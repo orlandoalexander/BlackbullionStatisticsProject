@@ -2,3 +2,9 @@
 __pycache__/
 *.py[cod]
 .DS_Store
+
+# R / RStudio (renv already ignores r_analysis/renv/library/)
+.Rproj.user
+.Rhistory
+.RData
+.Ruserdata
