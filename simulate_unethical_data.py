@@ -1,25 +1,64 @@
 """
-Simulated student finance data for the Blackbullion statistics project.
-Produces Simulated_Student_Data.xlsx with 3 sheets:
-  Transactions (20,000 rows), Funding Applications (2,000), Student Details (200,000)
-Reproducible: fixed seed. Run: python generate_student_data.py <output_dir>
+Simulated student finance data for the Blackbullion statistics project -- EXACT-AMOUNT ("unethical") version.
+
+Writes one workbook with three linked sheets:
+
+  Transactions          one row per student-week-category; exactly one of Inflow / Outflow is filled (whole GBP)
+  Funding Applications  one row per application; a student who applies more than once appears more than once
+  Student Details       one row per student
+
+Time model
+  The Blackbullion budgeting app launched in September 2023, so every student's data sit in a sub-window of
+  the weeks 2023-09-04 .. 2026-10-12.  "Week" and "Year" are the ISO week / ISO year of that week's Monday.
+  A student starts using the app mostly around the start of the academic year or of a term, and stops after
+  ~60 days, a term, about a year, several years -- or uses it in separate bursts (gappy).  The calendar drives
+  loan instalments (start of term), tuition, start-of-term spending and day-of-month bills (rent, utilities...).
+
+Funding applications
+  Exactly N_APPLICANTS distinct students apply; some apply again (>= 6 weeks later).  Applications only happen
+  in weeks when the student is using the app, and are likelier for stressed students, overdrawn students,
+  students spending more than they receive, and around end-of-term (and only rarely in the summer vacation).
+
+The ethical version, simulate_ethical_data.py, imports this module, re-uses the same simulation (same seed, same
+underlying students) and replaces every exact amount with a range.
+
+Run:  python simulate_unethical_data.py [--students 2000] [--applicants 200] [--seed 20261016]
+                                         [--out-dir .] [--format xlsx|csv]
 """
-import sys, math
+import argparse
+import sys
+import time
+from datetime import date, timedelta
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 
-OUT_DIR = sys.argv[1] if len(sys.argv) > 1 else "."
 SEED = 20261016
-rng = np.random.default_rng(SEED)
+N_STUDENTS = 2_000        # simulated students (the real dataset will be closer to 20,000)
+N_APPLICANTS = 200        # distinct students with at least one funding application
+EXCEL_MAX_ROWS = 1_048_576
+OUT_STEM = "unethical_simulated_data_v2"
 
-N_STUDENTS = 200_000
-N_TXN = 20_000
-N_FUND = 2_000
-TERM_START_WEEK = 38      # transactions window: weeks 38-50 of 2023
-N_WEEKS = 13
-TXN_YEAR = 2023
+APP_LAUNCH = date(2023, 9, 4)    # Monday of the launch week (September 2023)
+DATA_END = date(2026, 10, 12)    # Monday of the last complete week (data are 'as at' 2026-10-19)
 
-def expit(x): return 1 / (1 + math.exp(-x)) if np.isscalar(x) else 1 / (1 + np.exp(-x))
+
+def expit(x):
+    return 1.0 / (1.0 + np.exp(-x))
+
+
+def gbp(x):
+    """Whole pounds, at least GBP 1."""
+    return np.maximum(1, np.rint(x)).astype(np.int64)
+
+
+def lnorm(rng, med, sig, size=None):
+    """Log-normal draw with the given median and sigma (size defaults to the shape of med / sig)."""
+    if size is None:
+        size = np.shape(med) or np.shape(sig) or None
+    return med * np.exp(rng.normal(0.0, sig, size))
+
 
 # ---------------------------------------------------------------- categories
 CATEGORIES = """bank_fees_and_currency_exchange cash_withdrawals interest other_banking overdraft_fees
@@ -45,59 +84,24 @@ parking_and_tolls petrol_and_vehicle_charging public_transport service_stations 
 flights_and_airport_expenses holiday_and_travel_expenses other_travel other_utilities utilities_energy
 utilities_water_and_sewage waste_and_recycling""".split()
 CAT_SET = set(CATEGORIES)
+CAT_NAMES = np.array(sorted(CATEGORIES))                  # codes follow alphabetical order, so sorting codes sorts names
+CAT_CODE = {c: i for i, c in enumerate(CAT_NAMES)}
 
-# --------------------------------------------------------------- student table
-intl = rng.random(N_STUDENTS) < 0.25                       # rule: 25% international
-pt = rng.random(N_STUDENTS) < 0.12                         # rule: 12% part-time
-older = rng.random(N_STUDENTS) < np.where(pt, 0.70, 0.06)  # part-time students are older
-
-u = rng.random(N_STUDENTS)
-income_level = np.where(pt, (u > 0.20).astype(int) + (u > 0.65), (u > 0.30).astype(int) + (u > 0.80))  # 0 low,1 mid,2 high
-
-# hidden financial stress score: 70% low / 20% medium / 10% high
-z = -0.7 * income_level + 0.25 * intl + rng.normal(0, 1, N_STUDENTS)
-pct = (z.argsort().argsort() + 0.5) / N_STUDENTS
-stress = np.where(pct < 0.70, pct / 0.70 * 0.33,
-         np.where(pct < 0.90, 0.33 + (pct - 0.70) / 0.20 * 0.33, 0.66 + (pct - 0.90) / 0.10 * 0.34))
-stress_band = np.where(pct < 0.70, "low", np.where(pct < 0.90, "medium", "high"))
-
-has_child = rng.random(N_STUDENTS) < np.where(older, 0.35, 0.01)
-has_mortgage = rng.random(N_STUDENTS) < np.where(older, 0.22, 0.005)
-has_car = rng.random(N_STUDENTS) < np.where(older, 0.35, 0.05)
-has_veh_loan = has_car & older & (rng.random(N_STUDENTS) < 0.30)
-has_pet = rng.random(N_STUDENTS) < 0.08
-smoker = rng.random(N_STUDENTS) < 0.08
-gambler = rng.random(N_STUDENTS) < (0.02 + 0.10 * stress)   # ~5% overall, tilted to stress
-has_pension = older & pt & (rng.random(N_STUDENTS) < 0.15)
-has_rental = older & (rng.random(N_STUDENTS) < 0.05)
-has_benefit = rng.random(N_STUDENTS) < np.where(intl, 0.02, 0.15)
-
+# ------------------------------------------------------- universities / courses
 UNIS = ["Bristol", "Durham", "Oxford", "Cambridge", "Manchester", "Leeds", "Edinburgh", "Glasgow", "Birmingham",
         "Warwick", "Nottingham", "Sheffield", "Southampton", "Exeter", "Newcastle", "Liverpool",
         "King's College London", "UCL", "Imperial College London", "Cardiff", "York", "Bath", "Lancaster",
         "Loughborough", "Leicester", "Sussex", "Queen Mary", "Kent", "Aberdeen", "Swansea"]
-uni_w = np.array([4, 3, 3, 3, 5, 4, 4, 3, 4, 3, 4, 3, 3, 3, 3, 3, 4, 4, 3, 3, 3, 2, 2, 2, 2, 2, 3, 2, 2, 2], float)
+UNI_W = np.array([4, 3, 3, 3, 5, 4, 4, 3, 4, 3, 4, 3, 3, 3, 3, 3, 4, 4, 3, 3, 3, 2, 2, 2, 2, 2, 3, 2, 2, 2], float)
 COURSES = ["Maths", "English", "Computer Science", "Physics", "Chemistry", "Biology", "Economics", "Law",
            "Medicine", "Psychology", "History", "Politics", "Engineering", "Business Management", "Architecture",
            "Geography", "Philosophy", "Data Science", "Nursing", "Sociology", "Accounting and Finance",
            "Modern Languages", "Art and Design", "Pharmacy"]
-course_w = np.array([3, 3, 5, 2, 2, 3, 4, 4, 3, 4, 2, 2, 5, 5, 1.5, 2, 1.5, 3, 3, 2, 3, 1.5, 1.5, 1.5], float)
-
-start_years = np.arange(2019, 2026)
-sy_w = np.array([.10, .11, .13, .15, .17, .17, .17])
-student = pd.DataFrame({
-    "Student UUID": rng.choice(np.arange(1_000_000, 20_000_000), N_STUDENTS, replace=False),
-    "University": rng.choice(UNIS, N_STUDENTS, p=uni_w / uni_w.sum()),
-    "Course": rng.choice(COURSES, N_STUDENTS, p=course_w / course_w.sum()),
-    "Course Intensity": np.where(pt, "Part Time", "Full Time"),
-    "Course Start Year": rng.choice(start_years, N_STUDENTS, p=sy_w),
-    "Student Type": np.where(intl, "International", "UK"),
-})
-uid = student["Student UUID"].to_numpy()
-start_year = student["Course Start Year"].to_numpy()
+COURSE_W = np.array([3, 3, 5, 2, 2, 3, 4, 4, 3, 4, 2, 2, 5, 5, 1.5, 2, 1.5, 3, 3, 2, 3, 1.5, 1.5, 1.5], float)
+BASE_COURSE_LEN = {"Medicine": 5, "Architecture": 5, "Pharmacy": 4, "Engineering": 4, "Modern Languages": 4}  # else 3
 
 # ------------------------------------------------------------ transactions spec
-# (category, who, weekly prob, median £, lognormal sigma, kind)   all outflows
+# (category, who, weekly prob, median GBP, lognormal sigma, kind)   all outflows
 VAR = [
  ('groceries','all',.93,30,.45,'ess'), ('eating_out_and_takeaways','all',.75,14,.5,'disc'),
  ('coffee','all',.5,4.5,.35,'disc'), ('bars_and_pubs','all',.5,22,.5,'disc'),
@@ -147,278 +151,764 @@ INFLOW_VAR = [
  ('investment_income','all',.01,10,.7), ('crypto_platform_incoming','all',.005,40,.8),
  ('child_support_income','child',.04,60,.4), ('deposits','all',.004,500,.4),
 ]
-# monthly bills: (category, P(have) young, P(have) older, £ per month)
+# monthly bills: (category, P(have) young, P(have) older, GBP per month) -- paid on a fixed day of the month
 MONTHLY = [
  ('mobile',.85,.9,15), ('tv_streaming_services',.6,.5,10), ('digital_media_and_software',.35,.3,9),
  ('gym_and_fitness',.3,.15,25), ('broadband',.3,.85,26), ('utilities_energy',.25,.9,55),
  ('utilities_water_and_sewage',.1,.8,22), ('tv_licence',.1,.5,14), ('health_and_life_insurance',.05,.3,20),
  ('tv_broadband_and_mobile',.08,.1,40), ('waste_and_recycling',.0,.2,12),
 ]
-RENT_BASE = {0: 430, 1: 600, 2: 850}     # rule: rent depends on income level
-LOAN_BASE = {0: 4400, 1: 3800, 2: 3100}  # maintenance-loan style instalment by income level
-BAL_BASE = {0: 120, 1: 350, 2: 800}
-IM = {0: .85, 1: 1.0, 2: 1.2}            # income-level spending scale
+RENT_BASE = np.array([430, 600, 850])      # rule: rent depends on income level (0 low, 1 mid, 2 high)
+LOAN_BASE = np.array([4400, 3800, 3100])   # maintenance-loan instalment (one per term) by income level
+BAL_BASE = np.array([120, 350, 800])       # balance when a burst of app use starts
+IM = np.array([.85, 1.0, 1.2])             # income-level spending scale
 
-def lnorm(med, sig): return med * math.exp(rng.normal(0, sig))
-def gbp(x): return max(1, int(round(x)))
+# --------------------------------------------------------------------- calendar
+N_WEEKS = (DATA_END - APP_LAUNCH).days // 7 + 1
+MONDAYS = [APP_LAUNCH + timedelta(weeks=k) for k in range(N_WEEKS)]
+WEEK_YEAR = np.array([m.isocalendar()[0] for m in MONDAYS])
+WEEK_NO = np.array([m.isocalendar()[1] for m in MONDAYS])
 
-def applies(who, i, ctx):
-    return {'all': True, 'car': ctx['car'], 'pet': ctx['pet'], 'smoker': ctx['smoker'],
-            'child': ctx['child'], 'young': not ctx['older']}[who]
 
-def simulate_student(i):
-    s = stress[i]; inc = income_level[i]; is_intl = bool(intl[i]); is_pt = bool(pt[i]); old = bool(older[i])
-    ctx = dict(car=bool(has_car[i]), pet=bool(has_pet[i]), smoker=bool(smoker[i]),
-               child=bool(has_child[i]), older=old)
-    rows = []
-    def add(cat, week, inflow=None, outflow=None):
-        assert cat in CAT_SET, cat
-        rows.append((uid[i], week, TXN_YEAR, cat, inflow, outflow))
+def monday_on_or_after(d):
+    return d + timedelta(days=-d.weekday() % 7)
 
-    # --- per-student fixed traits
-    job = rng.random() < (0.85 if is_pt else 0.55)
-    job_base = 150 if is_pt else 60                          # rule: part-time earn more
-    loan_flag = (rng.random() < 0.90) if not is_intl else (rng.random() < 0.10)   # rule: domestic more likely
-    loan_amt = gbp(LOAN_BASE[inc] + rng.normal(0, 150))
-    funded = is_intl and (rng.random() < 0.90 - 0.5 * s)
-    tuition_amt = gbp(min(6000, max(1500, lnorm(3200, .25))))
-    pays_tuition = is_intl and (funded or rng.random() < 0.30)
-    tuition_t = int(rng.integers(0, 3))
-    rent_off = int(rng.integers(0, 4))
-    rent_amt = gbp(RENT_BASE[inc] * lnorm(1, .08))
-    mort_amt = gbp(lnorm(RENT_BASE[inc] * 1.3, .1))
-    benefit_amt = gbp(lnorm(55, .15))
-    bal = BAL_BASE[inc] * lnorm(1, .4)
-    monthly = {}
-    for cat, py, po, amt in MONTHLY:
-        if rng.random() < (po if old else py):
-            monthly[cat] = (gbp(amt * lnorm(1, .15)), int(rng.integers(0, 4)))
-    if has_mortgage[i]:
-        monthly['council_tax'] = (gbp(lnorm(130, .1)), int(rng.integers(0, 4)))
-        monthly['home_insurance'] = (gbp(lnorm(22, .15)), int(rng.integers(0, 4)))
-    if has_pet[i] and rng.random() < .4: monthly['pet_insurance'] = (gbp(lnorm(12, .15)), int(rng.integers(0, 4)))
-    if has_car[i]: monthly['vehicle_insurance'] = (gbp(lnorm(60, .2)), int(rng.integers(0, 4)))
-    if has_veh_loan[i]: monthly['vehicle_loan'] = (gbp(lnorm(190, .2)), int(rng.integers(0, 4)))
-    if old and rng.random() < .15: monthly['loan_repayment'] = (gbp(lnorm(70, .3)), int(rng.integers(0, 4)))
-    if old and job and rng.random() < .3: monthly['pensions'] = (gbp(lnorm(85, .3)), int(rng.integers(0, 4)))
-    monthly_in = {}
-    if has_pension[i]: monthly_in['pension_income'] = (gbp(lnorm(220, .2)), int(rng.integers(0, 4)))
-    if has_rental[i]: monthly_in['rental_income'] = (gbp(lnorm(380, .2)), int(rng.integers(0, 4)))
 
-    in_hist, out_hist, od_hist, unp_hist = [], [], [], []
-    apps = []
+def week_index(d):
+    """Index of the week (0 = launch week) that contains date d; negative before launch."""
+    return (d - APP_LAUNCH).days // 7
+
+
+# terms: (kind, first Monday, last day, academic year that began the previous September)
+TERMS = []
+for _ay in range(2022, 2027):
+    TERMS += [("autumn", monday_on_or_after(date(_ay, 9, 24)), date(_ay, 12, 15), _ay),
+              ("spring", monday_on_or_after(date(_ay + 1, 1, 8)), date(_ay + 1, 3, 22), _ay),
+              ("summer", monday_on_or_after(date(_ay + 1, 4, 15)), date(_ay + 1, 6, 14), _ay)]
+IS_TERM_START = np.zeros(N_WEEKS, bool)
+IN_TERM = np.zeros(N_WEEKS, bool)
+for _kind, _s, _e, _ay in TERMS:
+    _k = week_index(_s)
+    if 0 <= _k < N_WEEKS:
+        IS_TERM_START[_k] = True
+    for _t in range(max(_k, 0), N_WEEKS):
+        if MONDAYS[_t] > _e:
+            break
+        IN_TERM[_t] = True
+_starts = sorted(week_index(s) for _, s, _, _ in TERMS)
+TERM_WK = np.array([t - max(k for k in _starts if k <= t) for t in range(N_WEEKS)])   # weeks since term start
+VAC = np.array([(6, 15) <= (m.month, m.day) < (9, 24) for m in MONDAYS])               # summer vacation
+DOM = np.zeros((N_WEEKS, 32), bool)       # DOM[t, d] -> day-of-month d falls inside week t
+for _t, _m in enumerate(MONDAYS):
+    for _d in range(7):
+        DOM[_t, (_m + timedelta(days=_d)).day] = True
+
+
+def seasonal_weight(week_no):
+    """Relative odds of applying for funds by ISO week (carried over from v1)."""
+    w = 0.15 if 25 <= week_no <= 37 else 1.0                          # summer vacation
+    if week_no in (10, 11, 12, 22, 23, 24, 48, 49, 50, 51):          # end-of-term squeeze
+        w *= 2.0
+    return w
+
+
+LOG_SEASON = np.log([seasonal_weight(w) for w in WEEK_NO])
+
+# when students start using the app: mostly the first weeks of a term, mainly the autumn term
+TERM_KIND_W = {"autumn": 0.60, "spring": 0.22, "summer": 0.08}
+YEAR_W = {2022: 0.0, 2023: 0.75, 2024: 1.0, 2025: 1.25, 2026: 0.3}      # user base grows; 2026 cohort has barely begun
+OFFSET_P = (0.45, 0.30, 0.15, 0.10)                                      # term-start week, +1, +2, +3
+_cluster = np.zeros(N_WEEKS)
+for _kind, _s, _e, _ay in TERMS:
+    for _o, _p in enumerate(OFFSET_P):
+        _k = week_index(_s) + _o
+        if 0 <= _k < N_WEEKS:
+            _cluster[_k] += TERM_KIND_W[_kind] * YEAR_W[_ay] * _p
+_cluster[:3] += 0.06 * _cluster.sum() / 3                               # launch weeks before the autumn term
+ADOPT_P = 0.8 * _cluster / _cluster.sum() + 0.2 * IN_TERM / IN_TERM.sum()   # 20%: any term-time week
+ADOPT_P /= ADOPT_P.sum()
+
+
+# ------------------------------------------------------------------- students
+def draw_students(rng, n):
+    """Hidden traits that drive behaviour (v1 rules, unchanged)."""
+    h = {}
+    h["intl"] = intl = rng.random(n) < 0.25                          # rule: 25% international
+    h["pt"] = pt = rng.random(n) < 0.12                              # rule: 12% part-time
+    h["older"] = older = rng.random(n) < np.where(pt, 0.70, 0.06)    # part-time students are older
+    u = rng.random(n)
+    h["income"] = np.where(pt, (u > 0.20).astype(int) + (u > 0.65),
+                           (u > 0.30).astype(int) + (u > 0.80))      # 0 low, 1 mid, 2 high
+    # hidden financial stress score: 70% low / 20% medium / 10% high
+    z = -0.7 * h["income"] + 0.25 * intl + rng.normal(0, 1, n)
+    pct = (z.argsort().argsort() + 0.5) / n
+    h["stress"] = np.where(pct < 0.70, pct / 0.70 * 0.33,
+                  np.where(pct < 0.90, 0.33 + (pct - 0.70) / 0.20 * 0.33, 0.66 + (pct - 0.90) / 0.10 * 0.34))
+    h["band"] = np.where(pct < 0.70, "low", np.where(pct < 0.90, "medium", "high"))
+    h["child"] = rng.random(n) < np.where(older, 0.35, 0.01)
+    h["mortgage"] = rng.random(n) < np.where(older, 0.22, 0.005)
+    h["car"] = rng.random(n) < np.where(older, 0.35, 0.05)
+    h["veh_loan"] = h["car"] & older & (rng.random(n) < 0.30)
+    h["pet"] = rng.random(n) < 0.08
+    h["smoker"] = rng.random(n) < 0.08
+    h["gambler"] = rng.random(n) < (0.02 + 0.10 * h["stress"])       # ~5% overall, tilted to stress
+    h["pension"] = older & pt & (rng.random(n) < 0.15)
+    h["rental"] = older & (rng.random(n) < 0.05)
+    h["benefit"] = rng.random(n) < np.where(intl, 0.02, 0.15)
+    return h
+
+
+def course_lengths(rng, courses, pt):
+    """Years the course lasts: 3 (4-5 for some subjects, +1 for a placement year); part-time takes twice as long."""
+    base = np.array([BASE_COURSE_LEN.get(c, 3) for c in courses])
+    length = base + ((~pt) & (base <= 4) & (rng.random(len(base)) < 0.2))
+    return np.where(pt, np.minimum(6, 2 * length), length)
+
+
+# ------------------------------------------------------------------ usage windows
+USAGE_KINDS = ["short", "term", "year", "multi", "gappy"]
+USAGE_P = np.array([.27, .17, .17, .15, .24])
+YEAR_OF_STUDY_P = np.array([.55, .22, .14, .06, .03])      # year of study in which a student starts using the app
+
+
+def usage_windows(rng, n, length):
+    """When each student uses the app (weekly resolution, right-censored at the data end and the course end).
+
+    Returns active[n, N_WEEKS], seg_start[n, N_WEEKS] (first week of each burst), usage kind, Course Start Year.
+    """
+    active = np.zeros((n, N_WEEKS), bool)
+    seg_start = np.zeros((n, N_WEEKS), bool)
+    t0 = rng.choice(N_WEEKS, n, p=ADOPT_P)                                       # first week of use
+    ay0 = np.array([MONDAYS[t].year if MONDAYS[t].month >= 8 else MONDAYS[t].year - 1 for t in t0])
+    kmax = np.minimum(np.minimum(length - 1, ay0 - 2019), len(YEAR_OF_STUDY_P) - 1)
+    cum = np.cumsum(YEAR_OF_STUDY_P)
+    k = (rng.random(n)[:, None] * cum[kmax][:, None] > cum[None, :]).sum(1)      # truncated year-of-study draw
+    start_year = ay0 - k
+    last = np.minimum([week_index(date(int(sy) + int(L), 6, 30)) for sy, L in zip(start_year, length)], N_WEEKS - 1)
+    kind = rng.choice(len(USAGE_KINDS), n, p=USAGE_P)
+    for i in range(n):
+        a, name = int(t0[i]), USAGE_KINDS[kind[i]]
+        if name == "short":                                   # about 60 days
+            segs = [(a, a + int(rng.integers(8, 11)) - 1)]
+        elif name == "term":
+            segs = [(a, a + int(rng.integers(10, 15)) - 1)]
+        elif name == "year":
+            segs = [(a, a + int(rng.integers(34, 47)) - 1)]
+        elif name == "multi":                                 # until graduation or the data end, whichever is first
+            segs = [(a, a + int(rng.integers(70, 190)) - 1)]
+        else:                                                 # gappy: separate bursts with gaps in between
+            segs, s = [], a
+            for _ in range(int(rng.integers(2, 5))):
+                e = s + int(rng.integers(4, 21)) - 1
+                segs.append((s, e))
+                s = e + 1 + int(rng.integers(3, 31))
+        for s, e in segs:
+            e = min(e, int(last[i]))
+            if s <= e:
+                active[i, s:e + 1] = True
+                seg_start[i, s] = True
+    return active, seg_start, np.array(USAGE_KINDS)[kind], start_year.astype(int)
+
+
+# --------------------------------------------------------------- fixed finances
+RENT_DAY_P = np.full(28, 0.50 / 23)
+RENT_DAY_P[0], RENT_DAY_P[24:28] = 0.30, 0.05            # rent mostly due on the 1st or around the 25th-28th
+BILL_NAMES = [m[0] for m in MONTHLY] + ['council_tax', 'home_insurance', 'pet_insurance', 'vehicle_insurance',
+                                         'vehicle_loan', 'loan_repayment', 'pensions']
+INBILL_NAMES = ['pension_income', 'rental_income']
+
+
+def draw_finances(rng, h, n):
+    """Per-student fixed amounts, pay days and who has which bill."""
+    inc, s, intl, older = h["income"], h["stress"], h["intl"], h["older"]
+    P = {}
+    P["job"] = rng.random(n) < np.where(h["pt"], 0.85, 0.55)
+    P["job_base"] = np.where(h["pt"], 150, 60)                       # rule: part-time students earn more
+    P["summer_job"] = ~P["job"] & (rng.random(n) < 0.35)             # no term-time job, but works in the vacation
+    P["loan"] = rng.random(n) < np.where(intl, 0.10, 0.90)           # rule: domestic students more likely
+    P["loan_amt"] = gbp(LOAN_BASE[inc] + rng.normal(0, 150, n))
+    P["loan_lag"] = rng.integers(0, 2, n)                            # instalment lands in the term-start week or the next
+    P["funded"] = intl & (rng.random(n) < 0.90 - 0.5 * s)            # family / sponsor pays (less likely if stressed)
+    P["tuition_amt"] = gbp(np.clip(lnorm(rng, 3200, .25, n), 1500, 6000))
+    P["pays_tuition"] = intl & (P["funded"] | (rng.random(n) < 0.30))
+    P["tuition_lag"] = rng.integers(0, 3, n)
+    P["topup_day"] = rng.integers(1, 29, n)
+    P["rent_amt"] = gbp(RENT_BASE[inc] * lnorm(rng, 1, .08, n))      # rule: rent depends on income level
+    P["mort_amt"] = gbp(lnorm(rng, RENT_BASE[inc] * 1.3, .1, n))
+    P["rent_day"] = rng.choice(np.arange(1, 29), n, p=RENT_DAY_P)
+    P["rent_term_only"] = ~h["mortgage"] & (rng.random(n) < 0.45)    # 10-month tenancies: no rent in the vacation
+    P["benefit_amt"] = gbp(lnorm(rng, 55, .15, n))
+    has, amt = [], []
+    for _, py, po, a in MONTHLY:
+        has.append(rng.random(n) < np.where(older, po, py))
+        amt.append(lnorm(rng, a, .15, n))
+    for mask, a, sg in ((h["mortgage"], 130, .1), (h["mortgage"], 22, .15), (h["pet"] & (rng.random(n) < .4), 12, .15),
+                        (h["car"], 60, .2), (h["veh_loan"], 190, .2), (older & (rng.random(n) < .15), 70, .3),
+                        (older & P["job"] & (rng.random(n) < .3), 85, .3)):
+        has.append(mask)
+        amt.append(lnorm(rng, a, sg, n))
+    P["bill_has"], P["bill_amt"] = np.column_stack(has), gbp(np.column_stack(amt))
+    P["bill_day"] = rng.integers(1, 29, (n, len(BILL_NAMES)))
+    P["inbill_has"] = np.column_stack([h["pension"], h["rental"]])
+    P["inbill_amt"] = gbp(np.column_stack([lnorm(rng, 220, .2, n), lnorm(rng, 380, .2, n)]))
+    P["inbill_day"] = rng.integers(1, 29, (n, 2))
+    who = {'all': np.ones(n, bool), 'car': h["car"], 'pet': h["pet"], 'smoker': h["smoker"],
+           'child': h["child"], 'young': ~older}
+    P["app"] = np.column_stack([who[v[1]] for v in VAR])             # who buys which variable-spend category
+    P["app_in"] = np.column_stack([who[v[1]] for v in INFLOW_VAR])
+
+    # family / sponsor support: a monthly top-up covering part of the gap between expected spending and income
+    mean_spend = np.array([v[2] * v[3] * np.exp(v[4] ** 2 / 2) for v in VAR])
+    disc = np.array([v[5] == 'disc' for v in VAR])
+    exp_var = IM[inc] * (P["app"][:, ~disc] @ mean_spend[~disc] + P["app"][:, disc] @ mean_spend[disc])
+    exp_rent = np.where(h["mortgage"], P["mort_amt"], P["rent_amt"]) * 12 / 52 * np.where(P["rent_term_only"], .83, 1.)
+    exp_bills = (P["bill_has"] * P["bill_amt"]).sum(1) * 12 / 52
+    exp_other = np.where(intl, 55.0, 30.0)                           # cash, cards, bank fees, flights ...: not in the lists above
+    fee = P["tuition_amt"] * 2 / 52                                  # fees fall due twice a year
+    exp_fee_in = np.where(P["funded"], fee + 1800 * 2 / 52, np.where(P["pays_tuition"], 0.7 * fee, 0.0))
+    exp_in = (P["loan"] * P["loan_amt"] * 3 / 52 + P["job"] * 0.9 * P["job_base"] * (1 + 0.5 * s) * 1.05
+              + h["benefit"] * P["benefit_amt"] + (P["inbill_has"] * P["inbill_amt"]).sum(1) * 12 / 52 + exp_fee_in)
+    gap = np.maximum(0.0, exp_var + exp_rent + exp_bills + exp_other + P["pays_tuition"] * fee - exp_in)
+    cover = np.where(intl, np.where(P["funded"], 1.0, 0.8), np.array([0.7, 0.95, 1.05])[inc]) * (1 - 0.5 * s)
+    monthly = gap * cover * 52 / 12
+    P["support_amt"] = np.where(monthly >= 5, gbp(monthly * lnorm(rng, 1.0, 0.15, n)), 0)
+    return P
+
+
+
+# ------------------------------------------------------- weekly transactions: setup
+IN, OUT = 0, 1
+K = CAT_CODE
+assert {v[0] for v in VAR} | {v[0] for v in INFLOW_VAR} | set(BILL_NAMES) | set(INBILL_NAMES) <= CAT_SET
+
+LOAN_MULT = np.array([1.0, 0.9, 1.1])        # loan instalment at the start of the autumn / spring / summer term
+TERM_KIND_AT = np.full(N_WEEKS, -1)          # 0 / 1 / 2 on the Monday a term starts, else -1
+for _kind, _s, _e, _ay in TERMS:
+    if 0 <= week_index(_s) < N_WEEKS:
+        TERM_KIND_AT[week_index(_s)] = ("autumn", "spring", "summer").index(_kind)
+LOAN_MULT_AT = np.where(TERM_KIND_AT >= 0, LOAN_MULT[np.maximum(TERM_KIND_AT, 0)], 0.0)
+TUITION_AT = np.isin(TERM_KIND_AT, (0, 1))   # international fees are due at the start of the autumn and spring terms
+
+V_CAT = np.array([K[v[0]] for v in VAR])
+V_P = np.array([v[2] for v in VAR])
+V_MED = np.array([v[3] for v in VAR], float)
+V_SIG = np.array([v[4] for v in VAR])
+V_DISC = np.array([v[5] == 'disc' for v in VAR])
+V_BOOKS = np.array([v[0] == 'books_and_reading' for v in VAR])
+I_CAT = np.array([K[v[0]] for v in INFLOW_VAR])
+I_P = np.array([v[2] for v in INFLOW_VAR])
+I_MED = np.array([v[3] for v in INFLOW_VAR], float)
+I_SIG = np.array([v[4] for v in INFLOW_VAR])
+B_CAT = [K[b] for b in BILL_NAMES]
+IB_CAT = [K[b] for b in INBILL_NAMES]
+SWEEP_CATS, SWEEP_P = np.array([K['savings'], K['investments'], K['internal_transfers']]), [.7, .2, .1]
+
+
+def shifted(arr, t, lag):
+    """arr[t - lag] for an array of lags (0 where that is before the first week)."""
+    k = t - lag
+    return np.where(k >= 0, arr[np.maximum(k, 0)], 0)
+
+
+# ------------------------------------------------------------- weekly transactions
+def simulate_weeks(rng, h, P, active, seg_start):
+    """Run the calendar week by week for every student at once.
+
+    Returns the transactions (one entry per student-week-category-side, whole GBP) and the weekly histories that the
+    funding-application model needs (money in / out, overdraft-fee and unpaid-transaction flags, balance).
+    """
+    n = active.shape[0]
+    bal = np.zeros(n)
+    ev = {k: [] for k in ("stu", "wk", "cat", "side", "amt")}
+    hist = {"in": np.zeros((n, N_WEEKS)), "out": np.zeros((n, N_WEEKS)), "od": np.zeros((n, N_WEEKS), bool),
+            "unp": np.zeros((n, N_WEEKS), bool), "bal": np.full((n, N_WEEKS), np.nan, np.float32)}
+
     for t in range(N_WEEKS):
-        wk = TERM_START_WEEK + t
-        w_in = w_out = 0.0
-        od_flag = unp_flag = 0
-        def inflow(cat, amt):
-            nonlocal bal, w_in
-            amt = gbp(amt); add(cat, wk, inflow=amt); bal += amt; w_in += amt
-        def outflow(cat, amt):
-            nonlocal bal, w_out
-            amt = gbp(amt); add(cat, wk, outflow=amt); bal -= amt; w_out += amt
+        idx = np.flatnonzero(active[:, t])                  # students using the app this week
+        m = idx.size
+        if m == 0:
+            continue
+        s, inc, older = h["stress"][idx], h["income"][idx], h["older"][idx]
+        intl, funded = h["intl"][idx], P["funded"][idx]
+        new = idx[seg_start[idx, t]]
+        bal[new] = BAL_BASE[h["income"][new]] * lnorm(rng, 1.0, 0.4, new.size)      # balance when a burst of use starts
+        b = bal[idx]                                        # running balance, updated by every transaction
+        w_in, w_out = np.zeros(m), np.zeros(m)
+        od, unp = np.zeros(m, bool), np.zeros(m, bool)
+        vac = bool(VAC[t])
+
+        def put(sel, cat, side, amt, track=True):
+            """Record one transaction for each student in sel (positions among this week's active students)."""
+            if sel.size == 0:
+                return
+            amt = np.broadcast_to(amt, sel.shape).astype(np.int64)
+            ev["stu"].append(idx[sel].astype(np.int32))
+            ev["wk"].append(np.full(sel.size, t, np.int32))
+            ev["cat"].append(np.broadcast_to(cat, sel.shape).astype(np.int16))
+            ev["side"].append(np.full(sel.size, side, np.int8))
+            ev["amt"].append(amt.astype(np.int32))
+            tot = np.bincount(sel, weights=amt, minlength=m)
+            b[:] += tot if side == IN else -tot
+            if track:                                       # balancing transfers stay out of the weekly totals
+                (w_in if side == IN else w_out)[:] += tot
+
+        # ---- balancing transfers: family help when badly overdrawn, surplus swept into savings / investments
+        sel = np.flatnonzero((b < -150) & (rng.random(m) < 0.05 + 0.25 * (1 - s)))
+        put(sel, K['transfers_in'], IN, gbp(-b[sel] * rng.uniform(0.6, 1.4, sel.size)), track=False)
+        sel = np.flatnonzero((b > 2500) & (rng.random(m) < 0.15))
+        put(sel, rng.choice(SWEEP_CATS, sel.size, p=SWEEP_P), OUT,
+            gbp((b[sel] - 2000) * rng.uniform(0.3, 0.7, sel.size)), track=False)
 
         # ---- inflows
-        if t == 0 and loan_flag: inflow('student_loan', loan_amt)
-        if job and rng.random() < 0.9:
-            inflow('employment_income', lnorm(job_base * (1 + 0.5 * s), .3))   # stressed work more
-        if has_benefit[i]: inflow('benefits', benefit_amt)
-        if is_intl:
-            if funded and t == 0: inflow('transfers_in', tuition_amt + abs(rng.normal(1800, 500)))
-            elif funded and t % 4 == 1 and rng.random() < .75: inflow('transfers_in', lnorm(420, .3))
-            elif rng.random() < 0.04: inflow('transfers_in', lnorm(80, .5))
-        elif rng.random() < 0.12: inflow('transfers_in', lnorm(60, .5))
-        for cat, (amt, off) in monthly_in.items():
-            if t % 4 == off: inflow(cat, amt)
-        for cat, who, p, med, sig in INFLOW_VAR:
-            if applies(who, i, ctx) and rng.random() < p: inflow(cat, lnorm(med, sig))
-        if rng.random() < 0.012: inflow('savings', lnorm(40, .6))
-        if rng.random() < (0.003 + 0.03 * s): inflow('loan_incoming', lnorm(150, .6))
-        if rng.random() < 0.15:
-            if rng.random() < 0.5: inflow('internal_transfers', lnorm(60, .8))
-            else: outflow('internal_transfers', lnorm(60, .8))
-        if rng.random() < 0.06:
-            if rng.random() < 0.5: inflow('other_transfers', lnorm(30, .8))
-            else: outflow('other_transfers', lnorm(30, .8))
+        mult = shifted(LOAN_MULT_AT, t, P["loan_lag"][idx])         # loan instalment: term-start week, or the week after
+        sel = np.flatnonzero(P["loan"][idx] & (mult > 0))
+        put(sel, K['student_loan'], IN, gbp(P["loan_amt"][idx[sel]] * mult[sel]))
+
+        works = P["job"][idx] | (vac & P["summer_job"][idx])      # a term-time job, or a summer job
+        sel = np.flatnonzero(works & (rng.random(m) < 0.9))
+        put(sel, K['employment_income'], IN,                      # stressed students work more; more hours in the vacation
+            gbp(lnorm(rng, P["job_base"][idx[sel]] * (1 + 0.5 * s[sel]), 0.3) * (1.6 if vac else 1.0)))
+        sel = np.flatnonzero(h["benefit"][idx])
+        put(sel, K['benefits'], IN, P["benefit_amt"][idx[sel]])
+
+        fee_week = shifted(TUITION_AT, t, P["tuition_lag"][idx]).astype(bool)
+        sel = np.flatnonzero(intl & P["pays_tuition"][idx] & fee_week)       # international fees, and who covers them
+        fee = P["tuition_amt"][idx[sel]]
+        put(sel, K['transfers_in'], IN,
+            gbp(np.where(funded[sel], fee + np.abs(rng.normal(1800, 500, sel.size)), 0.7 * fee)))
+        put(sel, K['university_and_tuition'], OUT, fee)
+
+        sel = np.flatnonzero((P["support_amt"][idx] > 0) & DOM[t, P["topup_day"][idx]] & (rng.random(m) < 0.9))
+        put(sel, K['transfers_in'], IN, gbp(P["support_amt"][idx[sel]] * lnorm(rng, 1.0, 0.1, sel.size)))
+        sel = np.flatnonzero(rng.random(m) < np.where(intl, np.where(funded, 0.0, 0.04), 0.12))      # one-off gifts
+        put(sel, K['transfers_in'], IN, gbp(lnorm(rng, np.where(intl[sel], 80, 60), 0.5)))
+        for j, cat in enumerate(IB_CAT):                                      # monthly pension / rental income
+            sel = np.flatnonzero(P["inbill_has"][idx, j] & DOM[t, P["inbill_day"][idx, j]])
+            put(sel, cat, IN, P["inbill_amt"][idx[sel], j])
+        ii, jj = np.nonzero((rng.random((m, len(I_P))) < I_P) & P["app_in"][idx])
+        put(ii, I_CAT[jj], IN, gbp(I_MED[jj] * np.exp(rng.normal(0.0, I_SIG[jj]))))
+        sel = np.flatnonzero(rng.random(m) < 0.012)
+        put(sel, K['savings'], IN, gbp(lnorm(rng, 40, 0.6, sel.size)))
+        sel = np.flatnonzero(rng.random(m) < 0.003 + 0.03 * s)
+        put(sel, K['loan_incoming'], IN, gbp(lnorm(rng, 150, 0.6, sel.size)))
+        for cat, p, med in ((K['internal_transfers'], 0.15, 60), (K['other_transfers'], 0.06, 30)):   # either direction
+            sel = np.flatnonzero(rng.random(m) < p)
+            amt, inward = gbp(lnorm(rng, med, 0.8, sel.size)), rng.random(sel.size) < 0.5
+            put(sel[inward], cat, IN, amt[inward])
+            put(sel[~inward], cat, OUT, amt[~inward])
 
         # ---- fixed outflows
-        if t % 4 == rent_off:
-            if has_mortgage[i]: outflow('mortgage', mort_amt)
-            else: outflow('rent', rent_amt)
-        if is_intl and pays_tuition and t == tuition_t: outflow('university_and_tuition', tuition_amt)
-        elif not is_intl and rng.random() < 0.02: outflow('university_and_tuition', lnorm(120, .5))
-        for cat, (amt, off) in monthly.items():
-            if t % 4 == off: outflow(cat, amt)
+        due = DOM[t, P["rent_day"][idx]] & ~(vac & P["rent_term_only"][idx])      # term-time tenancies: no rent in the vacation
+        mort = h["mortgage"][idx]
+        sel = np.flatnonzero(due & mort)
+        put(sel, K['mortgage'], OUT, P["mort_amt"][idx[sel]])
+        sel = np.flatnonzero(due & ~mort)
+        put(sel, K['rent'], OUT, P["rent_amt"][idx[sel]])
+        sel = np.flatnonzero(~intl & (rng.random(m) < 0.02))
+        put(sel, K['university_and_tuition'], OUT, gbp(lnorm(rng, 120, 0.5, sel.size)))
+        for j, cat in enumerate(B_CAT):                                           # monthly bills, on their day of the month
+            sel = np.flatnonzero(P["bill_has"][idx, j] & DOM[t, P["bill_day"][idx, j]])
+            put(sel, cat, OUT, P["bill_amt"][idx[sel], j])
 
-        # ---- variable spending
-        thr = min(1.0, max(0.3, (bal + 150) / 350))          # broke students cut back
-        m = 0.85 + 0.45 * s                                   # stressed students: higher outflow share
-        spike = 1 + 0.35 * (1 - t / 3) if t < 3 else 1.0      # loan-day spike
-        for cat, who, p, med, sig, kind in VAR:
-            if not applies(who, i, ctx): continue
-            pp = p
-            if cat == 'books_and_reading' and t < 3: pp *= 3
-            if kind == 'disc': pp = min(.98, pp * (0.6 + 0.4 * thr))
-            if rng.random() < pp:
-                amt = lnorm(med, sig)
-                amt *= IM[inc] if kind == 'ess' else IM[inc] * m * thr * spike
-                outflow(cat, amt)
-        # saving (stressed students save less)
-        if rng.random() < 0.07 * (1 - s): outflow('savings', lnorm(40, .6) * thr)
+        # ---- variable spending (broke students cut back; stressed students spend a larger share of what they have)
+        thr = np.clip((b + 150) / 350, 0.3, 1.0)
+        spike = 1 + 0.35 * max(0.0, 1 - TERM_WK[t] / 3)                # loan-day spike in the first weeks of term
+        scale = 0.85 + 0.45 * s
+        p_mat = np.tile(V_P, (m, 1))
+        if TERM_WK[t] < 3:
+            p_mat[:, V_BOOKS] *= 3                                      # textbooks at the start of term
+        p_mat = np.where(V_DISC, np.minimum(0.98, p_mat * (0.6 + 0.4 * thr)[:, None]), p_mat)
+        ii, jj = np.nonzero((rng.random(p_mat.shape) < p_mat) & P["app"][idx])
+        amt = V_MED[jj] * np.exp(rng.normal(0.0, V_SIG[jj])) * IM[inc[ii]]
+        amt = np.where(V_DISC[jj], amt * scale[ii] * thr[ii] * spike * (0.85 if vac else 1.0), amt)
+        put(ii, V_CAT[jj], OUT, gbp(amt))
+        sel = np.flatnonzero(rng.random(m) < 0.07 * (1 - s))             # stressed students save less
+        put(sel, K['savings'], OUT, gbp(lnorm(rng, 40, 0.6, sel.size) * thr[sel]))
 
-        # international-specific outflows
-        if is_intl:
-            if rng.random() < 0.25: outflow('bank_fees_and_currency_exchange', lnorm(8, .8))
-            if rng.random() < 0.04: outflow('flights_and_airport_expenses', lnorm(320, .5))
-        else:
-            if rng.random() < 0.015: outflow('bank_fees_and_currency_exchange', lnorm(5, .6))
-            if rng.random() < 0.012: outflow('flights_and_airport_expenses', lnorm(90, .5))
+        # ---- bank fees and flights (more for international students; more flying in the vacation)
+        sel = np.flatnonzero(rng.random(m) < np.where(intl, 0.25, 0.015))
+        put(sel, K['bank_fees_and_currency_exchange'], OUT,
+            gbp(lnorm(rng, np.where(intl[sel], 8, 5), np.where(intl[sel], 0.8, 0.6))))
+        sel = np.flatnonzero(rng.random(m) < np.where(intl, 0.04, 0.012) * (2 if vac else 1))
+        put(sel, K['flights_and_airport_expenses'], OUT, gbp(lnorm(rng, np.where(intl[sel], 320, 90), 0.5)))
 
-        # ---- stress-driven behaviours (higher when stress high AND balance low)
-        lowbal = 2.0 if bal < 100 else 1.0
-        if rng.random() < (0.10 + 0.22 * s) * lowbal: outflow('cash_withdrawals', lnorm(30, .5))
-        if rng.random() < (0.02 + 0.22 * s) * lowbal: outflow('buy_now_pay_later', lnorm(30, .5))
-        if rng.random() < (0.01 + 0.12 * s) * lowbal * (1.8 if bal < 0 else 1.0):
-            outflow('unpaid_transactions', lnorm(25, .5)); unp_flag = 1
-        if rng.random() < (0.02 + 0.10 * s + (0.04 if old else 0)): outflow('credit_cards', lnorm(45, .6))
-        if rng.random() < (0.003 + 0.04 * s): outflow('debt_management', lnorm(40, .5))
-        if rng.random() < (0.002 + 0.02 * s): outflow('other_borrowing_and_loans', lnorm(40, .5))
+        # ---- stress-driven behaviours (more likely when stress is high AND the balance is low)
+        lowbal = np.where(b < 100, 2.0, 1.0)
+        for cat, p, med, sig in (
+                ('cash_withdrawals', (0.10 + 0.22 * s) * lowbal, 30, 0.5),
+                ('buy_now_pay_later', (0.02 + 0.22 * s) * lowbal, 30, 0.5),
+                ('unpaid_transactions', (0.01 + 0.12 * s) * lowbal * np.where(b < 0, 1.8, 1.0), 25, 0.5),
+                ('credit_cards', 0.02 + 0.10 * s + 0.04 * older, 45, 0.6),
+                ('debt_management', 0.003 + 0.04 * s, 40, 0.5),
+                ('other_borrowing_and_loans', 0.002 + 0.02 * s, 40, 0.5)):
+            sel = np.flatnonzero(rng.random(m) < p)
+            put(sel, K[cat], OUT, gbp(lnorm(rng, med, sig, sel.size)))
+            if cat == 'unpaid_transactions':
+                unp[sel] = True
 
-        # ---- gambling (5% of students)
-        if gambler[i]:
-            if rng.random() < 0.55: outflow('gambling_and_betting', min(250, lnorm(15 * (1 + s), .8)))
-            if rng.random() < 0.07: inflow('gambling_and_betting', min(600, lnorm(60, .9)))
-            if rng.random() < 0.10: outflow('other_gambling_and_lotteries', lnorm(8, .5))
+        # ---- gambling (a small group of students)
+        gam = h["gambler"][idx]
+        sel = np.flatnonzero(gam & (rng.random(m) < 0.55))
+        put(sel, K['gambling_and_betting'], OUT, gbp(np.minimum(250, lnorm(rng, 15 * (1 + s[sel]), 0.8))))
+        sel = np.flatnonzero(gam & (rng.random(m) < 0.07))
+        put(sel, K['gambling_and_betting'], IN, gbp(np.minimum(600, lnorm(rng, 60, 0.9, sel.size))))
+        sel = np.flatnonzero(gam & (rng.random(m) < 0.10))
+        put(sel, K['other_gambling_and_lotteries'], OUT, gbp(lnorm(rng, 8, 0.5, sel.size)))
 
         # ---- overdraft fees
-        if bal < 0 and rng.random() < 0.65:
-            outflow('overdraft_fees', lnorm(12, .4)); od_flag = 1
+        sel = np.flatnonzero((b < 0) & (rng.random(m) < 0.5))
+        put(sel, K['overdraft_fees'], OUT, gbp(lnorm(rng, 12, 0.4, sel.size)))
+        od[sel] = True
 
-        in_hist.append(w_in); out_hist.append(w_out); od_hist.append(od_flag); unp_hist.append(unp_flag)
+        bal[idx] = b
+        hist["in"][idx, t], hist["out"][idx, t] = w_in, w_out
+        hist["od"][idx, t], hist["unp"][idx, t], hist["bal"][idx, t] = od, unp, b
 
-        # ---- funding application hazard (rule: outflow relative to inflow, stress, overdrafts, unpaid)
-        if t >= 1 and t + 1 < N_WEEKS and len(apps) < 2:
-            lo = max(0, t - 3)
-            ratio4 = sum(out_hist[lo:t + 1]) / max(sum(in_hist[lo:t + 1]), 1.0)
-            ratio4 = min(ratio4, 3.0)
-            lg = (HAZ_INTERCEPT + 2.0 * s + 0.9 * min(1.5, max(-0.8, ratio4 - 1))
-                  + 0.9 * max(od_hist[-2:]) + 0.9 * max(unp_hist[-2:]))
-            if rng.random() < expit(lg): apps.append((uid[i], TXN_YEAR, wk + 1, s))
-    return rows, apps
+    return merge_events(ev), hist
 
-HAZ_INTERCEPT = -5.6
 
-# choose tracked students: started 2021-2023, enough rows to reach 20,000
-elig = np.where((start_year >= 2021) & (start_year <= 2023))[0]
-order = rng.permutation(elig)
-txn_rows, tracked_apps, tracked_idx = [], [], []
-for i in order:
-    r, a = simulate_student(i)
-    txn_rows.extend(r); tracked_apps.extend(a); tracked_idx.append(i)
-    if len(txn_rows) >= N_TXN: break
+def merge_events(ev):
+    """Add up repeated (student, week, category, side) events; return arrays sorted by that key."""
+    stu, wk, cat, side, amt = (np.concatenate(ev[k]) for k in ("stu", "wk", "cat", "side", "amt"))
+    n_cat = len(CAT_NAMES)
+    key = ((stu.astype(np.int64) * N_WEEKS + wk) * n_cat + cat) * 2 + side      # students, weeks, categories, side in order
+    order = np.argsort(key, kind="stable")
+    key, amt = key[order], amt[order].astype(np.int64)
+    first = np.flatnonzero(np.r_[True, key[1:] != key[:-1]])
+    amt, key = np.add.reduceat(amt, first), key[first]
+    side, key = key % 2, key // 2
+    cat, key = key % n_cat, key // n_cat
+    return key // N_WEEKS, key % N_WEEKS, cat, side, amt
 
-txn = pd.DataFrame(txn_rows, columns=["Student UUID", "Week", "Year", "Category", "Inflow", "Outflow"])
-txn = txn.sort_values(["Student UUID", "Week", "Category"], kind="stable").reset_index(drop=True)
-txn = txn.iloc[:N_TXN].copy()
-last_week = txn.groupby("Student UUID")["Week"].max()
-tracked_apps = [a for a in tracked_apps if a[0] in last_week.index and a[2] <= last_week[a[0]] + 1 and a[2] <= 50]
-txn["Inflow"] = txn["Inflow"].astype("Int64"); txn["Outflow"] = txn["Outflow"].astype("Int64")
+
+def transactions_frame(uid, stu, wk, cat, side, amt):
+    """Student UUID, Week, Year, Category, Inflow, Outflow -- exactly one of Inflow / Outflow is filled in per row."""
+    amt = amt.astype(np.int64)
+    return pd.DataFrame({"Student UUID": uid[stu], "Week": WEEK_NO[wk], "Year": WEEK_YEAR[wk],
+                         "Category": CAT_NAMES[cat],
+                         "Inflow": pd.arrays.IntegerArray(amt, side != IN),
+                         "Outflow": pd.arrays.IntegerArray(amt, side != OUT)})
+
 
 # ------------------------------------------------------------ funding applications
-idx_of = pd.Series(np.arange(N_STUDENTS), index=uid)
-n_pop = N_FUND - len(tracked_apps)
-w_all = np.exp(2.4 * stress)                           # applicants skew to stressed students
-years = np.arange(2019, 2026); y_w = np.array([.08, .10, .13, .15, .17, .18, .19]); y_w /= y_w.sum()
-wk_w = np.ones(52)
-wk_w[24:37] = 0.15                                      # summer
-for w in (10, 11, 12, 22, 23, 24, 48, 49, 50, 51): wk_w[w - 1] *= 2.0   # end-of-term squeeze
-wk_w /= wk_w.sum()
-pop = []
-yr_draw = rng.choice(years, n_pop, p=y_w)
-for y in years:
-    n = int((yr_draw == y).sum())
-    if n == 0: continue
-    mask = (start_year <= y) & (y <= start_year + 3)
-    p = w_all * mask; p /= p.sum()
-    pick = rng.choice(N_STUDENTS, n, p=p)
-    rep = rng.random(n) < 0.10                          # some repeat applicants within the year
-    if rep.sum() and n > 1:
-        pick[rep] = rng.choice(pick, rep.sum())
-    wks = rng.choice(np.arange(1, 53), n, p=wk_w)
-    for ix, wk in zip(pick, wks): pop.append((uid[ix], int(y), int(wk), stress[ix]))
-apps = pd.DataFrame(tracked_apps + pop, columns=["Student UUID", "Year", "Week", "stress"])
-apps = apps.sort_values(["Year", "Week"], kind="stable").reset_index(drop=True)
-apps["prior"] = apps.groupby("Student UUID").cumcount()
-sbar = apps["stress"].mean()
-
-def solve(fn, target):
-    lo, hi = -8.0, 8.0
-    for _ in range(60):
+def bisect(f, target, lo, hi, steps=80):
+    """x in [lo, hi] with f(x) = target, for an increasing f."""
+    for _ in range(steps):
         mid = (lo + hi) / 2
-        if fn(mid).mean() > target: hi = mid
-        else: lo = mid
+        if f(mid) < target:
+            lo = mid
+        else:
+            hi = mid
     return (lo + hi) / 2
 
-# hardship share: 60% overall, rising with stress
-lo, hi = 0.0, 1.0
-for _ in range(60):
-    mid = (lo + hi) / 2
-    if np.clip(mid + 0.4 * apps["stress"], 0.05, 0.95).mean() > 0.60: hi = mid
-    else: lo = mid
-p_h = np.clip((lo + hi) / 2 + 0.4 * apps["stress"], 0.05, 0.95)
-is_h = rng.random(len(apps)) < p_h.to_numpy()
-apps["Type of Fund"] = np.where(is_h, "Hardship Fund", "Not Hardship Fund")
-score = 1.6 * (apps["stress"] - sbar) - 0.5 * apps["prior"]
-aw = np.zeros(len(apps), bool)
-for flag, target in ((True, 0.55), (False, 0.35)):
-    sel = (is_h == flag)
-    b = solve(lambda b: expit(b + score[sel].to_numpy()), target)
-    aw[sel] = rng.random(sel.sum()) < expit(b + score[sel].to_numpy())
-apps["Was it Awarded"] = np.where(aw, "Yes", "No")
-apps["Funding Application No."] = np.arange(1, len(apps) + 1)
-funding = apps[["Funding Application No.", "Week", "Year", "Type of Fund", "Was it Awarded", "Student UUID"]].copy()
 
-# ------------------------------------------------------------------ write xlsx
-path = f"{OUT_DIR}/Simulated_Student_Data.xlsx"
-with pd.ExcelWriter(path, engine="xlsxwriter") as xw:
-    for name, df in (("Transactions", txn), ("Funding Applications", funding), ("Student Details", student)):
-        df.to_excel(xw, sheet_name=name, index=False)
-        ws = xw.sheets[name]; wb = xw.book
-        ws.freeze_panes(1, 0); ws.autofilter(0, 0, len(df), len(df.columns) - 1)
+def trailing_sum(x, k):
+    """For each week t, the sum of x over the k weeks before it (weeks t-k .. t-1)."""
+    c = np.concatenate([np.zeros((x.shape[0], 1)), np.cumsum(x, axis=1)], axis=1)      # c[:, j] = sum of x[:, :j]
+    return c[:, :N_WEEKS] - c[:, np.maximum(np.arange(N_WEEKS) - k, 0)]
+
+
+def hazard_logit(stress, hist, active):
+    """Log-odds (before the intercept) of applying in each week, from what happened in the weeks before it.
+
+    Stress, spending more than comes in (last 4 weeks), an overdraft fee or an unpaid transaction (last 2 weeks) and
+    the time of year all raise the odds.  Only weeks in which the student is using the app and also used it the
+    week before can see an application.
+    """
+    ratio = np.minimum(trailing_sum(hist["out"], 4) / np.maximum(trailing_sum(hist["in"], 4), 1.0), 3.0)
+    x = (2.0 * stress[:, None] + 0.9 * np.clip(ratio - 1.0, -0.8, 1.5)
+         + 0.9 * (trailing_sum(hist["od"], 2) > 0) + 0.9 * (trailing_sum(hist["unp"], 2) > 0) + LOG_SEASON)
+    can_apply = np.zeros_like(active)
+    can_apply[:, 1:] = active[:, 1:] & active[:, :-1]
+    return x, can_apply
+
+
+def week_probs(x, can_apply, a):
+    return np.where(can_apply, np.minimum(expit(a + x), 1 - 1e-12), 0.0)
+
+
+def ever_applies(p):
+    """P(a student applies at least once) from their weekly probabilities p."""
+    return -np.expm1(np.log1p(-p).sum(axis=1))
+
+
+def calibrate_intercept(x, can_apply, k):
+    """Intercept for which the expected number of students who ever apply is exactly k."""
+    possible = int(can_apply.any(axis=1).sum())
+    if k > possible:
+        raise ValueError(f"{k} applicants requested but only {possible} students have a week in which they could apply")
+    return bisect(lambda a: ever_applies(week_probs(x, can_apply, a)).sum(), k, -30.0, 15.0)
+
+
+def pick_applicants(rng, pi, k, block=256, max_blocks=400):
+    """Exactly k distinct students: independent Bernoulli(pi) draws, redrawn until the total is k."""
+    for _ in range(max_blocks):
+        draws = rng.random((block, pi.size)) < pi
+        hit = np.flatnonzero(draws.sum(axis=1) == k)
+        if hit.size:
+            return np.flatnonzero(draws[hit[0]])
+    raise RuntimeError(f"could not draw exactly {k} applicants in {block * max_blocks:,} tries")
+
+
+def draw_applications(rng, stress, applicants, p):
+    """Application weeks: a first one for each applicant, then possibly repeats.  p[j] = applicant j's weekly probs.
+
+    The first week is drawn given that the student applies at all.  A repeat gets likelier with stress, less likely
+    each time, and happens at least 6 weeks after the previous application.  Returns (student index, week index).
+    """
+    none_before = np.cumprod(1 - p, axis=1)
+    first_p = p * np.concatenate([np.ones((p.shape[0], 1)), none_before[:, :-1]], axis=1)   # P(first application in week t)
+    cdf = np.cumsum(first_p, axis=1)
+    u = (1.0 - rng.random(p.shape[0])) * cdf[:, -1]
+    first = (cdf < u[:, None]).sum(axis=1)
+    stu, wk = list(applicants), [int(w) for w in first]
+    for j, i in enumerate(applicants):
+        prev, repeats = wk[j], 0
+        while rng.random() < (0.08 + 0.24 * stress[i]) * 0.5 ** repeats:
+            w = p[j].copy()
+            w[:prev + 6] = 0.0
+            if w.sum() <= 0.0:
+                break
+            prev = int(rng.choice(N_WEEKS, p=w / w.sum()))
+            stu.append(i)
+            wk.append(prev)
+            repeats += 1
+    return np.array(stu), np.array(wk)
+
+
+def funding_frame(rng, uid, stress, stu, wk):
+    """Funding Applications table: type of fund (60% hardship) and award (55% hardship / 35% other) by stress."""
+    order = np.lexsort((stu, wk))                                  # chronological, ties by student
+    stu, wk = stu[order], wk[order]
+    prior = pd.Series(stu).groupby(stu).cumcount().to_numpy()      # earlier applications by the same student
+    s = stress[stu]
+    a = bisect(lambda a: np.clip(a + 0.4 * s, 0.05, 0.95).mean(), 0.60, -2.0, 2.0)
+    hardship = rng.random(stu.size) < np.clip(a + 0.4 * s, 0.05, 0.95)
+    score = 1.6 * (s - s.mean()) - 0.5 * prior                     # stressed students are awarded more; repeats less
+    awarded = np.zeros(stu.size, bool)
+    for group, target in ((hardship, 0.55), (~hardship, 0.35)):
+        if group.any():
+            b = bisect(lambda b: expit(b + score[group]).mean(), target, -20.0, 20.0)
+            awarded[group] = rng.random(group.sum()) < expit(b + score[group])
+    return pd.DataFrame({"Funding Application No.": np.arange(1, stu.size + 1), "Week": WEEK_NO[wk],
+                         "Year": WEEK_YEAR[wk], "Type of Fund": np.where(hardship, "Hardship Fund", "Not Hardship Fund"),
+                         "Was it Awarded": np.where(awarded, "Yes", "No"), "Student UUID": uid[stu]})
+
+
+def simulate_applications(rng, uid, stress, active, hist, k):
+    x, can_apply = hazard_logit(stress, hist, active)
+    a = calibrate_intercept(x, can_apply, k)
+    p = week_probs(x, can_apply, a)
+    applicants = pick_applicants(rng, ever_applies(p), k)
+    stu, wk = draw_applications(rng, stress, applicants, p[applicants])
+    return funding_frame(rng, uid, stress, stu, wk)
+
+
+# ------------------------------------------------------------------ the simulation
+def simulate(n_students=N_STUDENTS, n_applicants=N_APPLICANTS, seed=SEED, verbose=True):
+    """Simulate everything.  Returns the three tables plus the hidden traits behind them (used for checking)."""
+    def say(msg):
+        if verbose:
+            print(f"[{time.time() - tic:6.1f}s] {msg}", flush=True)
+
+    tic = time.time()
+    rng = np.random.default_rng(seed)
+    uid = np.sort(rng.choice(19_000_000, n_students, replace=False) + 1_000_000)      # 7-digit student IDs
+    uni = rng.choice(len(UNIS), n_students, p=UNI_W / UNI_W.sum())
+    course = rng.choice(len(COURSES), n_students, p=COURSE_W / COURSE_W.sum())
+    h = draw_students(rng, n_students)
+    length = course_lengths(rng, np.array(COURSES)[course], h["pt"])
+    active, seg_start, kind, start_year = usage_windows(rng, n_students, length)
+    P = draw_finances(rng, h, n_students)
+    say(f"{n_students:,} students drawn; {int(active.sum()):,} student-weeks of app use")
+    (stu, wk, cat, side, amt), hist = simulate_weeks(rng, h, P, active, seg_start)
+    transactions = transactions_frame(uid, stu, wk, cat, side, amt)
+    say(f"{len(transactions):,} transactions")
+    funding = simulate_applications(rng, uid, h["stress"], active, hist, n_applicants)
+    say(f"{len(funding):,} funding applications from {funding['Student UUID'].nunique():,} students")
+    students = pd.DataFrame({"Student UUID": uid, "University": np.array(UNIS)[uni], "Course": np.array(COURSES)[course],
+                             "Course Intensity": np.where(h["pt"], "Part Time", "Full Time"),
+                             "Course Start Year": start_year, "Student Type": np.where(h["intl"], "International", "UK")})
+    return {"transactions": transactions, "funding": funding, "students": students, "uid": uid, "hidden": h,
+            "finances": P, "active": active, "seg_start": seg_start, "usage": kind, "hist": hist}
+
+
+# --------------------------------------------------------------------- writing
+def column_width(name, values):
+    """Excel column width: fits the header and, for text columns, the longest value."""
+    longest = len(name)
+    if values.dtype == object or pd.api.types.is_string_dtype(values):
+        lengths = values.dropna().astype(str).str.len()
+        if len(lengths):
+            longest = max(longest, int(lengths.max()))
+    return min(max(longest, 10) + 2, 45)
+
+
+def write_xlsx(path, tables, money_cols=()):
+    """One sheet per table (header row, frozen, filterable); money_cols are shown as GBP amounts."""
+    import xlsxwriter
+    wb = xlsxwriter.Workbook(str(path), {"constant_memory": True})
+    bold, money = wb.add_format({"bold": True}), wb.add_format({"num_format": "£#,##0"})
+    for name, df in tables.items():
+        ws = wb.add_worksheet(name)
+        ws.write_row(0, 0, list(df.columns), bold)
         for j, col in enumerate(df.columns):
-            width = max(len(col), 12) + 2
-            if col in ("Category", "University", "Course", "Type of Fund"): width = 34 if col == "Category" else 24
-            ws.set_column(j, j, width, wb.add_format({"num_format": "£#,##0"}) if col in ("Inflow", "Outflow") else None)
+            ws.set_column(j, j, column_width(col, df[col]), money if col in money_cols else None)
+        ws.freeze_panes(1, 0)
+        ws.autofilter(0, 0, len(df), len(df.columns) - 1)
+        cols = [df[c].to_numpy(dtype=object, na_value=None).tolist() for c in df.columns]
+        for r, row in enumerate(zip(*cols), start=1):
+            ws.write_row(r, 0, row)
+    wb.close()
 
-# ------------------------------------------------------------------ checks
-print("rows:", len(txn), len(funding), len(student))
-print("student ids unique:", student["Student UUID"].is_unique)
-print("txn ids in student:", txn["Student UUID"].isin(student["Student UUID"]).all(),
-      "| fund ids in student:", funding["Student UUID"].isin(student["Student UUID"]).all())
-print("txn cats valid:", txn["Category"].isin(CAT_SET).all(), "| distinct cats used:", txn["Category"].nunique(), "of", len(CAT_SET))
-print("one side only:", (txn["Inflow"].notna() ^ txn["Outflow"].notna()).all())
-print("tracked students:", txn["Student UUID"].nunique(), "| tracked apps:", len(tracked_apps))
-print("intl share %.3f | pt share %.3f | gambler share %.3f" % (intl.mean(), pt.mean(), gambler.mean()))
-print("stress bands:", pd.Series(stress_band).value_counts(normalize=True).round(3).to_dict())
-t = txn.merge(student.assign(stress=stress, band=stress_band), on="Student UUID")
-emp = t[t.Category == "employment_income"].groupby("Course Intensity")["Inflow"].mean()
-print("mean weekly employment_income by intensity:", emp.round(1).to_dict())
-ls = student.assign(has_loan=student["Student UUID"].isin(txn.loc[txn.Category == "student_loan", "Student UUID"]))
-tl = ls[ls["Student UUID"].isin(txn["Student UUID"])].groupby("Student Type")["has_loan"].mean()
-print("share with student_loan (tracked) by type:", tl.round(2).to_dict())
-tt = t.groupby("band").agg(out=("Outflow", "sum"), inn=("Inflow", "sum"), n=("Student UUID", "nunique"))
-tt["out/in"] = tt.out / tt.inn; print(tt.round(2))
-for c in ("overdraft_fees", "buy_now_pay_later", "unpaid_transactions", "cash_withdrawals"):
-    x = t[t.Category == c].groupby("band").size() / tt.n
-    print(c, "rows per student by band:", x.round(2).to_dict())
-print("rent by income level (mean):", pd.Series({k: v for k, v in zip(*np.unique(income_level, return_counts=True))}).to_dict())
-rr = t[t.Category == "rent"].merge(pd.DataFrame({"Student UUID": uid, "inc": income_level}), on="Student UUID").groupby("inc")["Outflow"].mean()
-print("mean rent payment by income level:", rr.round(0).to_dict())
-fi = funding.merge(student[["Student UUID", "Student Type"]], on="Student UUID")
-fb = funding.assign(band=pd.Series(stress, index=uid).reindex(funding["Student UUID"]).pipe(
-    lambda s: np.where(s.values < .33, "low", np.where(s.values < .66, "medium", "high"))))
-print("hardship share: %.3f" % (funding["Type of Fund"] == "Hardship Fund").mean())
-print("award rate by type:", funding.assign(a=funding["Was it Awarded"] == "Yes").groupby("Type of Fund")["a"].mean().round(3).to_dict())
-print("applications by stress band:", fb["band"].value_counts().to_dict(), "(population share 70/20/10%)")
-print("intl share of applications: %.3f" % (fi["Student Type"] == "International").mean())
-print("saved", path)
+
+def save(tables, out_dir, stem, fmt="xlsx", money_cols=()):
+    """Write the tables as one workbook -- or as CSV files if asked, or if a sheet would not fit in Excel."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    too_long = [name for name, df in tables.items() if len(df) > EXCEL_MAX_ROWS - 1]
+    if fmt == "xlsx" and too_long:
+        print(f"WARNING: {', '.join(too_long)} would not fit on an Excel sheet (limit {EXCEL_MAX_ROWS - 1:,} data "
+              f"rows) -- writing CSV files instead.", flush=True)
+        fmt = "csv"
+    if fmt == "xlsx":
+        path = out_dir / f"{stem}.xlsx"
+        write_xlsx(path, tables, money_cols)
+        return [path]
+    paths = []
+    for name, df in tables.items():
+        paths.append(out_dir / f"{stem}_{name.lower().replace(' ', '_')}.csv")
+        df.to_csv(paths[-1], index=False)
+    return paths
+
+
+def make_parser(description=None):
+    ap = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--students", type=int, default=N_STUDENTS, help="students to simulate (default %(default)s)")
+    ap.add_argument("--applicants", type=int, default=N_APPLICANTS,
+                    help="distinct students who apply for funding (default %(default)s)")
+    ap.add_argument("--seed", type=int, default=SEED, help="random seed (default %(default)s)")
+    ap.add_argument("--out-dir", type=Path, default=Path("."), help="folder for the output (default: here)")
+    ap.add_argument("--format", choices=("xlsx", "csv"), default="xlsx", help="output format (default xlsx)")
+    return ap
+
+
+def parse_args(argv=None, description=None):
+    return make_parser(description).parse_args(argv)
+
+
+# ------------------------------------------------------------------- validation
+def week_lookup(year, week):
+    """Week index (0 = launch week) for ISO year / week columns; NaN when a pair lies outside the data window."""
+    return pd.Series(np.arange(N_WEEKS), index=WEEK_YEAR * 100 + WEEK_NO).reindex(
+        np.asarray(year) * 100 + np.asarray(week)).to_numpy()
+
+
+def check_integrity(sim, n_applicants):
+    """Hard checks (assertions): IDs link up, values are valid, rows are unique, dates and applications make sense."""
+    t, f, s, uid, active = sim["transactions"], sim["funding"], sim["students"], sim["uid"], sim["active"]
+    assert s["Student UUID"].is_unique
+    assert t["Student UUID"].isin(s["Student UUID"]).all() and f["Student UUID"].isin(s["Student UUID"]).all()
+    assert s["University"].isin(UNIS).all() and s["Course"].isin(COURSES).all()
+    assert s["Course Intensity"].isin(["Full Time", "Part Time"]).all() and s["Student Type"].isin(["UK", "International"]).all()
+    assert t["Category"].isin(CAT_SET).all(), "unknown category"
+    assert (t["Inflow"].notna() ^ t["Outflow"].notna()).all(), "every row needs exactly one of Inflow / Outflow"
+    assert t[["Inflow", "Outflow"]].min().min() >= 1, "amounts are at least GBP 1"
+    assert not t.assign(side=t["Inflow"].isna()).duplicated(["Student UUID", "Year", "Week", "Category", "side"]).any()
+    t_wk = week_lookup(t["Year"], t["Week"])
+    assert not np.isnan(t_wk).any(), "transaction outside the Sep-2023 .. Oct-2026 window"
+    assert active[np.searchsorted(uid, t["Student UUID"].to_numpy()), t_wk.astype(int)].all(), \
+        "transaction in a week when the student is not using the app"
+
+    assert f["Type of Fund"].isin(["Hardship Fund", "Not Hardship Fund"]).all() and f["Was it Awarded"].isin(["Yes", "No"]).all()
+    assert (f["Funding Application No."] == np.arange(1, len(f) + 1)).all()
+    assert f["Student UUID"].nunique() == n_applicants, "wrong number of unique applicants"
+    assert len(f) > n_applicants, "no repeat applications"
+    f_wk, f_stu = week_lookup(f["Year"], f["Week"]), np.searchsorted(uid, f["Student UUID"].to_numpy())
+    assert not np.isnan(f_wk).any() and (np.diff(f_wk) >= 0).all(), "applications must be inside the window, in date order"
+    f_wk = f_wk.astype(int)
+    assert active[f_stu, f_wk].all() and active[f_stu, f_wk - 1].all(), "application while not using the app"
+    gaps = pd.Series(f_wk).groupby(f_stu).diff().dropna()
+    assert len(gaps) == len(f) - n_applicants and (gaps >= 6).all(), "repeat applications must be >= 6 weeks apart"
+    print("integrity checks passed")
+
+
+def report(sim):
+    """Print the checks that the built-in rules (and the new time model) show up in the data."""
+    t, f, s, uid, h = sim["transactions"], sim["funding"], sim["students"], sim["uid"], sim["hidden"]
+    active, hist = sim["active"], sim["hist"]
+    band = pd.Series(h["band"], index=uid)
+    weeks = pd.Series(active.sum(axis=1), index=uid)
+    month = np.array([m.month for m in MONDAYS])
+    print(f"\nstudents {len(s):,} | transaction rows {len(t):,} | funding applications {len(f):,} "
+          f"from {f['Student UUID'].nunique():,} students")
+    t_wk = week_lookup(t["Year"], t["Week"])
+    print("data window: %s .. %s (%d weeks) | transactions run from the week of %s to the week of %s" % (
+        MONDAYS[0], MONDAYS[-1], N_WEEKS, MONDAYS[int(np.nanmin(t_wk))], MONDAYS[int(np.nanmax(t_wk))]))
+    print("intl share %.3f | part-time share %.3f | gambler share %.3f" % (h["intl"].mean(), h["pt"].mean(), h["gambler"].mean()))
+    print("stress bands:", band.value_counts(normalize=True).round(3).to_dict())
+
+    print("\n-- when students use the app")
+    first = active.argmax(axis=1)
+    near_start = (TERM_WK[first] <= 3) & (IN_TERM[first] | IS_TERM_START[first])
+    print("first week of use within 3 weeks of a term start: %.2f" % near_start.mean())
+    print("first week of use by calendar month:", pd.Series(month[first]).value_counts(normalize=True).sort_index().round(2).to_dict())
+    print("first week of use by year:", pd.Series(WEEK_YEAR[first]).value_counts(normalize=True).sort_index().round(2).to_dict())
+    print("weeks of app use by usage type:")
+    print(weeks.groupby(sim["usage"]).describe()[["count", "mean", "min", "50%", "max"]].round(1).to_string())
+
+    print("\n-- calendar (summer-cliff check: no collapse once the vacation starts)")
+    rows = {}
+    for mo in range(1, 13):
+        a = active[:, month == mo]
+        if a.any():
+            bal = hist["bal"][:, month == mo][a]
+            rows[mo] = {"student-weeks": int(a.sum()), "mean in": hist["in"][:, month == mo][a].mean(),
+                        "mean out": hist["out"][:, month == mo][a].mean(), "% overdrawn": 100 * (bal < 0).mean(),
+                        "% od fee": 100 * hist["od"][:, month == mo][a].mean(), "median bal": np.median(bal)}
+    print(pd.DataFrame(rows).T.round(1).to_string())
+
+    print("\n-- balances by stress band (closing balance in weeks of app use)")
+    pct = {b: np.nanpercentile(hist["bal"][(band == b).to_numpy()], [5, 25, 50, 75, 95]).round(0) for b in ("low", "medium", "high")}
+    print(pd.DataFrame(pct, index=["p5", "p25", "median", "p75", "p95"]).T.to_string())
+
+    d = t.merge(pd.DataFrame({"Student UUID": uid, "band": band.to_numpy(), "inc": h["income"]}), on="Student UUID")
+    d = d.merge(s[["Student UUID", "Course Intensity"]], on="Student UUID")
+    emp = d[d.Category == "employment_income"].groupby("Course Intensity")["Inflow"].mean()
+    print("\nmean employment_income payment by course intensity:", emp.round(1).to_dict())
+    loan = s.assign(has=s["Student UUID"].isin(t.loc[t.Category == "student_loan", "Student UUID"]))
+    print("share of students ever getting a student_loan, by type:", loan.groupby("Student Type")["has"].mean().round(2).to_dict())
+    tt = d.groupby("band").agg(out=("Outflow", "sum"), inn=("Inflow", "sum"))
+    tt["out/in"] = tt.out / tt.inn
+    print(tt.round(2).to_string())
+    for c in ("overdraft_fees", "buy_now_pay_later", "unpaid_transactions", "cash_withdrawals"):
+        rate = d[d.Category == c].groupby("band").size() / weeks.groupby(band).sum()
+        print(f"{c} per 100 student-weeks by band:", (100 * rate).round(1).to_dict())
+    rent = d[d.Category == "rent"].groupby("inc")["Outflow"].mean()
+    print("mean rent payment by income level:", rent.round(0).to_dict())
+
+    print("\n-- funding applications")
+    fb = band.reindex(f["Student UUID"]).to_numpy()
+    f_wk = week_lookup(f["Year"], f["Week"]).astype(int)
+    print("hardship share: %.3f" % (f["Type of Fund"] == "Hardship Fund").mean())
+    print("award rate by type:", f.assign(a=f["Was it Awarded"] == "Yes").groupby("Type of Fund")["a"].mean().round(3).to_dict())
+    print("applications by stress band:", pd.Series(fb).value_counts().to_dict(), "(population share 70/20/10%)")
+    print("intl share of applications: %.3f" % (f["Student UUID"].map(s.set_index("Student UUID")["Student Type"]) == "International").mean())
+    print("applications per applicant:", f["Student UUID"].value_counts().value_counts().sort_index().to_dict())
+    print("applications by calendar month:", pd.Series(month[f_wk]).value_counts().sort_index().to_dict())
+
+
+def main(argv=None):
+    args = parse_args(argv, __doc__)
+    sim = simulate(args.students, args.applicants, args.seed)
+    check_integrity(sim, args.applicants)
+    report(sim)
+    tables = {"Transactions": sim["transactions"], "Funding Applications": sim["funding"],
+              "Student Details": sim["students"]}
+    tic = time.time()
+    for path in save(tables, args.out_dir, OUT_STEM, args.format, money_cols=("Inflow", "Outflow")):
+        print(f"saved {path} ({path.stat().st_size / 1e6:.1f} MB, {time.time() - tic:.0f}s)")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

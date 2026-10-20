@@ -1,0 +1,68 @@
+\documentclass[tikz,border=8pt]{standalone}
+\usepackage[T1]{fontenc}
+\usepackage{amssymb}
+\usetikzlibrary{positioning,arrows.meta,calc}
+
+\definecolor{obsfill}{RGB}{230,240,250}
+\definecolor{obsline}{RGB}{40,90,150}
+\definecolor{hidfill}{RGB}{252,238,232}
+\definecolor{hidline}{RGB}{170,70,30}
+
+\tikzset{
+  sheet/.style={draw=obsline, thick, rounded corners=3pt, fill=obsfill,
+                align=left, inner sep=7pt, font=\small},
+  hidden/.style={draw=hidline, thick, dashed, rounded corners=3pt, fill=hidfill,
+                align=left, inner sep=7pt, font=\small},
+  flow/.style={-{Stealth[length=2.6mm]}, thick, draw=black!70},
+  lab/.style={font=\scriptsize\itshape, align=center, fill=white, inner sep=1.5pt}
+}
+\newcommand{\sep}{\;$\cdot$\;}
+
+\begin{document}
+\begin{tikzpicture}
+
+% Student Details (top)
+\node[sheet, text width=13.1cm] (stu) {%
+  \textbf{Student Details} \hfill (200{,}000 rows)\\[2pt]
+  Student UUID\sep University\sep Course\sep Course Intensity\sep
+  Course Start Year\sep Student Type};
+
+% Hidden traits (middle)
+\node[hidden, text width=13.1cm, below=18mm of stu] (hid) {%
+  \textbf{Hidden traits} \textit{(used to generate the data, not in the dataset)}\\[3pt]
+  \textbf{Financial stress score} (0--1; 70\% low, 20\% medium, 10\% high)\\
+  \textbf{Income level} (low / medium / high)\sep Older student\sep Gambler (${\approx}5\%$)\\
+  Has child\sep Has mortgage\sep Has car / vehicle loan\sep Pet owner\sep Smoker\\
+  Receives benefits\sep Gets student loan\sep Family-funded (international)\\
+  Has job\sep Running balance};
+
+% Transactions and Funding (bottom), placed explicitly
+\path (hid.south) ++(0,-22mm) coordinate (row);
+\node[sheet, text width=5.0cm, anchor=north east] (txn) at ($(row)+(-1.3cm,0)$) {%
+  \textbf{Transactions}\\ {\scriptsize(20{,}000 rows)}\\[2pt]
+  Student UUID\\ Week\\ Year\\ Category\\ Inflow\\ Outflow};
+\node[sheet, text width=5.0cm, anchor=north west] (fun) at ($(row)+(1.3cm,0)$) {%
+  \textbf{Funding Applications}\\ {\scriptsize(2{,}000 rows)}\\[2pt]
+  Funding Application No.\\ Week\\ Year\\ Type of Fund\\ Was it Awarded\\ Student UUID};
+
+% Arrows
+\draw[flow] (stu.south) -- node[lab, right=1mm] {Student Type and Course Intensity\\ feed the hidden traits} (hid.north);
+
+\coordinate (a) at ($(hid.south)+(-4cm,0)$);
+\draw[flow] (a) -- node[lab, left=1mm] {stress, income level,\\ lifestyle flags} (a |- txn.north);
+
+\coordinate (b) at ($(hid.south)+(4cm,0)$);
+\draw[flow] (b) -- node[lab, right=1mm] {stress drives\\ applications and awards} (b |- fun.north);
+
+\draw[flow] (txn.east) -- node[lab, above=1mm] {outflow/inflow,\\ overdrafts,\\ unpaid} (fun.west);
+
+% Key
+\node[sheet, minimum width=7mm, minimum height=4mm, inner sep=0pt, anchor=north west]
+  (k1) at ($(txn.south west)+(0,-8mm)$) {};
+\node[right=2mm of k1, font=\scriptsize] {Observed columns (in the dataset)};
+\node[hidden, minimum width=7mm, minimum height=4mm, inner sep=0pt, anchor=north west]
+  (k2) at ($(k1.north west)+(6.5cm,0)$) {};
+\node[right=2mm of k2, font=\scriptsize] {Hidden traits (simulation only)};
+
+\end{tikzpicture}
+\end{document}
