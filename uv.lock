@@ -41,6 +41,11 @@ dependencies = [
     { name = "xlsxwriter" },
 ]
 
+[package.dev-dependencies]
+dev = [
+    { name = "ipykernel" },
+]
+
 [package.metadata]
 requires-dist = [
     { name = "ipykernel", specifier = ">=7.4.0" },
@@ -50,6 +55,9 @@ requires-dist = [
     { name = "seaborn", specifier = ">=0.13.2" },
     { name = "xlsxwriter", specifier = ">=3.2.9" },
 ]
+
+[package.metadata.requires-dev]
+dev = [{ name = "ipykernel", specifier = ">=7.4.0" }]
 
 [[package]]
 name = "cffi"
