@@ -230,11 +230,27 @@ ADOPT_P /= ADOPT_P.sum()
 
 
 # ------------------------------------------------------------------- students
-def draw_students(rng, n):
-    """Hidden traits that drive behaviour (v1 rules, unchanged)."""
+# Two kinds of student trait, drawn in two steps:
+#   OBSERVED (profile) traits -- drawn here AND written to the output tables, as Blackbullion's real data holds them
+#       Student UUID, University, Course, Student Type (intl), Course Intensity (pt)
+#   HIDDEN traits -- drawn from the profile, drive behaviour in the simulation, but are never written to any table
+#       older, income level, stress score / band, child, mortgage, car, vehicle loan, pet, smoker, gambler,
+#       pension, rental income, benefits   (job, loan, family funding etc. follow in draw_finances)
+def draw_profile(rng, n):
+    """OBSERVED traits: the profile fields that appear in Student Details.  Draw order is fixed (reproducible seeds)."""
+    p = {}
+    p["uid"] = np.sort(rng.choice(19_000_000, n, replace=False) + 1_000_000)               # student IDs
+    p["uni"] = rng.choice(len(UNIS), n, p=UNI_W / UNI_W.sum())                              # index into UNIS
+    p["course"] = rng.choice(len(COURSES), n, p=COURSE_W / COURSE_W.sum())                  # index into COURSES
+    p["intl"] = rng.random(n) < 0.24                                 # Student Type: 24% international
+    p["pt"] = rng.random(n) < 0.19                                   # Course Intensity: 19% part-time
+    return p
+
+
+def draw_hidden_traits(rng, profile, n):
+    """HIDDEN traits that drive behaviour (v1 rules, unchanged).  Built from the observed profile (intl, pt)."""
+    intl, pt = profile["intl"], profile["pt"]
     h = {}
-    h["intl"] = intl = rng.random(n) < 0.25                          # rule: 25% international
-    h["pt"] = pt = rng.random(n) < 0.12                              # rule: 12% part-time
     h["older"] = older = rng.random(n) < np.where(pt, 0.70, 0.06)    # part-time students are older
     u = rng.random(n)
     h["income"] = np.where(pt, (u > 0.20).astype(int) + (u > 0.65),
@@ -328,9 +344,8 @@ def draw_finances(rng, h, n):
     P["loan"] = rng.random(n) < np.where(intl, 0.10, 0.90)           # rule: domestic students more likely
     P["loan_amt"] = gbp(LOAN_BASE[inc] + rng.normal(0, 150, n))
     P["loan_lag"] = rng.integers(0, 2, n)                            # instalment lands in the term-start week or the next
-    P["funded"] = intl & (rng.random(n) < 0.90 - 0.5 * s)            # family / sponsor pays (less likely if stressed)
     P["tuition_amt"] = gbp(np.clip(lnorm(rng, 3200, .25, n), 1500, 6000))
-    P["pays_tuition"] = intl & (P["funded"] | (rng.random(n) < 0.30))
+    P["pays_tuition"] = intl.copy()                                  # every international student pays fees
     P["tuition_lag"] = rng.integers(0, 3, n)
     P["topup_day"] = rng.integers(1, 29, n)
     P["rent_amt"] = gbp(RENT_BASE[inc] * lnorm(rng, 1, .08, n))      # rule: rent depends on income level
@@ -365,11 +380,11 @@ def draw_finances(rng, h, n):
     exp_bills = (P["bill_has"] * P["bill_amt"]).sum(1) * 12 / 52
     exp_other = np.where(intl, 55.0, 30.0)                           # cash, cards, bank fees, flights ...: not in the lists above
     fee = P["tuition_amt"] * 2 / 52                                  # fees fall due twice a year
-    exp_fee_in = np.where(P["funded"], fee + 1800 * 2 / 52, np.where(P["pays_tuition"], 0.7 * fee, 0.0))
+    exp_fee_in = np.where(P["pays_tuition"], fee, 0.0)
     exp_in = (P["loan"] * P["loan_amt"] * 3 / 52 + P["job"] * 0.9 * P["job_base"] * (1 + 0.5 * s) * 1.05
               + h["benefit"] * P["benefit_amt"] + (P["inbill_has"] * P["inbill_amt"]).sum(1) * 12 / 52 + exp_fee_in)
     gap = np.maximum(0.0, exp_var + exp_rent + exp_bills + exp_other + P["pays_tuition"] * fee - exp_in)
-    cover = np.where(intl, np.where(P["funded"], 1.0, 0.8), np.array([0.7, 0.95, 1.05])[inc]) * (1 - 0.5 * s)
+    cover = np.where(intl, 0.8, np.array([0.7, 0.95, 1.05])[inc]) * (1 - 0.5 * s)
     monthly = gap * cover * 52 / 12
     P["support_amt"] = np.where(monthly >= 5, gbp(monthly * lnorm(rng, 1.0, 0.15, n)), 0)
     return P
@@ -401,7 +416,7 @@ I_MED = np.array([v[3] for v in INFLOW_VAR], float)
 I_SIG = np.array([v[4] for v in INFLOW_VAR])
 B_CAT = [K[b] for b in BILL_NAMES]
 IB_CAT = [K[b] for b in INBILL_NAMES]
-SWEEP_CATS, SWEEP_P = np.array([K['savings'], K['investments'], K['internal_transfers']]), [.7, .2, .1]
+SWEEP_CATS, SWEEP_P = np.array([K['savings'], K['investments']]), [.78, .22]
 
 
 def shifted(arr, t, lag):
@@ -429,7 +444,7 @@ def simulate_weeks(rng, h, P, active, seg_start):
         if m == 0:
             continue
         s, inc, older = h["stress"][idx], h["income"][idx], h["older"][idx]
-        intl, funded = h["intl"][idx], P["funded"][idx]
+        intl = h["intl"][idx]
         new = idx[seg_start[idx, t]]
         bal[new] = BAL_BASE[h["income"][new]] * lnorm(rng, 1.0, 0.4, new.size)      # balance when a burst of use starts
         b = bal[idx]                                        # running balance, updated by every transaction
@@ -472,15 +487,14 @@ def simulate_weeks(rng, h, P, active, seg_start):
         put(sel, K['benefits'], IN, P["benefit_amt"][idx[sel]])
 
         fee_week = shifted(TUITION_AT, t, P["tuition_lag"][idx]).astype(bool)
-        sel = np.flatnonzero(intl & P["pays_tuition"][idx] & fee_week)       # international fees, and who covers them
+        sel = np.flatnonzero(intl & P["pays_tuition"][idx] & fee_week)       # international fees, matched by a transfer in
         fee = P["tuition_amt"][idx[sel]]
-        put(sel, K['transfers_in'], IN,
-            gbp(np.where(funded[sel], fee + np.abs(rng.normal(1800, 500, sel.size)), 0.7 * fee)))
+        put(sel, K['transfers_in'], IN, fee)                                 # family sends the fee, the student pays it
         put(sel, K['university_and_tuition'], OUT, fee)
 
         sel = np.flatnonzero((P["support_amt"][idx] > 0) & DOM[t, P["topup_day"][idx]] & (rng.random(m) < 0.9))
         put(sel, K['transfers_in'], IN, gbp(P["support_amt"][idx[sel]] * lnorm(rng, 1.0, 0.1, sel.size)))
-        sel = np.flatnonzero(rng.random(m) < np.where(intl, np.where(funded, 0.0, 0.04), 0.12))      # one-off gifts
+        sel = np.flatnonzero(rng.random(m) < np.where(intl, 0.04, 0.12))      # one-off gifts
         put(sel, K['transfers_in'], IN, gbp(lnorm(rng, np.where(intl[sel], 80, 60), 0.5)))
         for j, cat in enumerate(IB_CAT):                                      # monthly pension / rental income
             sel = np.flatnonzero(P["inbill_has"][idx, j] & DOM[t, P["inbill_day"][idx, j]])
@@ -491,11 +505,6 @@ def simulate_weeks(rng, h, P, active, seg_start):
         put(sel, K['savings'], IN, gbp(lnorm(rng, 40, 0.6, sel.size)))
         sel = np.flatnonzero(rng.random(m) < 0.003 + 0.03 * s)
         put(sel, K['loan_incoming'], IN, gbp(lnorm(rng, 150, 0.6, sel.size)))
-        for cat, p, med in ((K['internal_transfers'], 0.15, 60), (K['other_transfers'], 0.06, 30)):   # either direction
-            sel = np.flatnonzero(rng.random(m) < p)
-            amt, inward = gbp(lnorm(rng, med, 0.8, sel.size)), rng.random(sel.size) < 0.5
-            put(sel[inward], cat, IN, amt[inward])
-            put(sel[~inward], cat, OUT, amt[~inward])
 
         # ---- fixed outflows
         due = DOM[t, P["rent_day"][idx]] & ~(vac & P["rent_term_only"][idx])      # term-time tenancies: no rent in the vacation
@@ -504,8 +513,7 @@ def simulate_weeks(rng, h, P, active, seg_start):
         put(sel, K['mortgage'], OUT, P["mort_amt"][idx[sel]])
         sel = np.flatnonzero(due & ~mort)
         put(sel, K['rent'], OUT, P["rent_amt"][idx[sel]])
-        sel = np.flatnonzero(~intl & (rng.random(m) < 0.02))
-        put(sel, K['university_and_tuition'], OUT, gbp(lnorm(rng, 120, 0.5, sel.size)))
+        # domestic tuition fees are paid straight to the university (by the Student Loans Company or by parents): not in the data
         for j, cat in enumerate(B_CAT):                                           # monthly bills, on their day of the month
             sel = np.flatnonzero(P["bill_has"][idx, j] & DOM[t, P["bill_day"][idx, j]])
             put(sel, cat, OUT, P["bill_amt"][idx[sel], j])
@@ -706,17 +714,17 @@ def simulate_applications(rng, uid, stress, active, hist, k):
 
 # ------------------------------------------------------------------ the simulation
 def simulate(n_students=N_STUDENTS, n_applicants=N_APPLICANTS, seed=SEED, verbose=True):
-    """Simulate everything.  Returns the three tables plus the hidden traits behind them (used for checking)."""
+    """Simulate everything.  Returns the three tables plus the observed profile and hidden traits behind them (used for checking)."""
     def say(msg):
         if verbose:
             print(f"[{time.time() - tic:6.1f}s] {msg}", flush=True)
 
     tic = time.time()
     rng = np.random.default_rng(seed)
-    uid = np.sort(rng.choice(19_000_000, n_students, replace=False) + 1_000_000)      # 7-digit student IDs
-    uni = rng.choice(len(UNIS), n_students, p=UNI_W / UNI_W.sum())
-    course = rng.choice(len(COURSES), n_students, p=COURSE_W / COURSE_W.sum())
-    h = draw_students(rng, n_students)
+    profile = draw_profile(rng, n_students)                       # observed traits (written to Student Details)
+    uid, uni, course = profile["uid"], profile["uni"], profile["course"]
+    hidden = draw_hidden_traits(rng, profile, n_students)         # hidden traits (simulation only)
+    h = {**profile, **hidden}                                     # the rest of the simulation reads both from h
     length = course_lengths(rng, np.array(COURSES)[course], h["pt"])
     active, seg_start, kind, start_year = usage_windows(rng, n_students, length)
     P = draw_finances(rng, h, n_students)
@@ -729,7 +737,7 @@ def simulate(n_students=N_STUDENTS, n_applicants=N_APPLICANTS, seed=SEED, verbos
     students = pd.DataFrame({"Student UUID": uid, "University": np.array(UNIS)[uni], "Course": np.array(COURSES)[course],
                              "Course Intensity": np.where(h["pt"], "Part Time", "Full Time"),
                              "Course Start Year": start_year, "Student Type": np.where(h["intl"], "International", "UK")})
-    return {"transactions": transactions, "funding": funding, "students": students, "uid": uid, "hidden": h,
+    return {"transactions": transactions, "funding": funding, "students": students, "uid": uid, "profile": profile, "hidden": hidden,
             "finances": P, "active": active, "seg_start": seg_start, "usage": kind, "hist": hist}
 
 
@@ -835,7 +843,8 @@ def check_integrity(sim, n_applicants):
 
 def report(sim):
     """Print the checks that the built-in rules (and the new time model) show up in the data."""
-    t, f, s, uid, h = sim["transactions"], sim["funding"], sim["students"], sim["uid"], sim["hidden"]
+    t, f, s, uid = sim["transactions"], sim["funding"], sim["students"], sim["uid"]
+    h = {**sim["profile"], **sim["hidden"]}
     active, hist = sim["active"], sim["hist"]
     band = pd.Series(h["band"], index=uid)
     weeks = pd.Series(active.sum(axis=1), index=uid)
