@@ -1,7 +1,7 @@
 """
-Simulated student finance data for the Blackbullion statistics project -- RANGE ("ethical") version.
+Simulated student finance data for the Blackbullion statistics project -- RANGE ("sanitised") version.
 
-Runs the exact-amount simulation in simulate_unethical_data.py (same seed, so the same students, weeks and
+Runs the exact-amount simulation in simulate_unsanitised_data.py (same seed, so the same students, weeks and
 transactions underneath) and then coarsens it, so that no exact amount, university or course is left:
 
   Transactions          Inflow / Outflow hold a range such as "£25.00 - £49.99" instead of a whole-pound amount;
@@ -21,7 +21,7 @@ How a Transactions row is built
   As before, exactly one of Inflow / Outflow holds a range in each row.  The other cell is blank -- or "£0" with
   --zero-fill (the "£0" range exists in every class but is otherwise never needed).
 
-Run:  python simulate_ethical_data.py [--students 2000] [--applicants 200] [--seed 20261016]
+Run:  python generate_sanitised_data.py [--students 2000] [--applicants 200] [--seed 20261016]
                                       [--out-dir .] [--format xlsx|csv] [--zero-fill]
 """
 import re
@@ -31,9 +31,9 @@ import time
 import numpy as np
 import pandas as pd
 
-import simulate_unethical_data as su
+import simulate_unsanitised_data as su
 
-OUT_STEM = "ethical_simulated_data_v2"
+OUT_STEM = "sanitised_simulated_data_v2"
 
 # ------------------------------------------------------------ university / course types
 RUSSELL_GROUP = {"Bristol", "Durham", "Oxford", "Cambridge", "Manchester", "Leeds", "Edinburgh", "Glasgow",
@@ -125,7 +125,7 @@ assert set(CRC_LABELS) == set(CRC_CLASSES)
 
 
 # ------------------------------------------------------------------- building the tables
-def ethical_students(students):
+def sanitised_students(students):
     """Student Details with University -> University Type and Course -> Course Type."""
     return pd.DataFrame({"Student UUID": students["Student UUID"],
                          "University Type": students["University"].map(UNI_TYPE),
@@ -135,7 +135,7 @@ def ethical_students(students):
                          "Student Type": students["Student Type"]})
 
 
-def ethical_transactions(t, zero_fill=False):
+def sanitised_transactions(t, zero_fill=False):
     """Weekly totals per student, allowed category and side, each replaced by the range it falls in."""
     cat = t["Category"].map(CATEGORY_MAP)
     keep = cat.notna().to_numpy()                                       # drop categories that are not allowed
@@ -156,13 +156,13 @@ def ethical_transactions(t, zero_fill=False):
                          "Outflow": np.where(inflow, blank, label)})
 
 
-def ethical_tables(sim, zero_fill=False):
-    return {"Transactions": ethical_transactions(sim["transactions"], zero_fill),
-            "Funding Applications": sim["funding"], "Student Details": ethical_students(sim["students"])}
+def sanitised_tables(sim, zero_fill=False):
+    return {"Transactions": sanitised_transactions(sim["transactions"], zero_fill),
+            "Funding Applications": sim["funding"], "Student Details": sanitised_students(sim["students"])}
 
 
 # ------------------------------------------------------------------------- validation
-def check_ethical(sim, tables, zero_fill=False):
+def check_sanitised(sim, tables, zero_fill=False):
     """Hard checks (assertions): the range tables are a faithful, allowed-categories-only coarsening of the exact ones."""
     t, f, s = sim["transactions"], sim["funding"], sim["students"]
     et, ef, es = tables["Transactions"], tables["Funding Applications"], tables["Student Details"]
@@ -201,7 +201,7 @@ def check_ethical(sim, tables, zero_fill=False):
     low = pd.Series(lab).map({label: b[0] for label, b in bounds.items()}).to_numpy()
     high = pd.Series(lab).map({label: b[1] for label, b in bounds.items()}).to_numpy()
     assert ((low <= total) & (total <= high)).all(), "an exact weekly total lies outside its range"
-    print("ethical checks passed")
+    print("sanitised checks passed")
 
 
 def report(sim, tables):
@@ -240,8 +240,8 @@ def main(argv=None):
     args = ap.parse_args(argv)
     sim = su.simulate(args.students, args.applicants, args.seed)
     su.check_integrity(sim, args.applicants)
-    tables = ethical_tables(sim, args.zero_fill)
-    check_ethical(sim, tables, args.zero_fill)
+    tables = sanitised_tables(sim, args.zero_fill)
+    check_sanitised(sim, tables, args.zero_fill)
     report(sim, tables)
     tic = time.time()
     for path in su.save(tables, args.out_dir, OUT_STEM, args.format):

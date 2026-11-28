@@ -1,5 +1,5 @@
 """
-Simulated student finance data for the Blackbullion statistics project -- EXACT-AMOUNT ("unethical") version.
+Simulated student finance data for the Blackbullion statistics project -- EXACT-AMOUNT ("unsanitised") version.
 
 Writes one workbook with three linked sheets:
 
@@ -19,10 +19,10 @@ Funding applications
   in weeks when the student is using the app, and are likelier for stressed students, overdrawn students,
   students spending more than they receive, and around end-of-term (and only rarely in the summer vacation).
 
-The ethical version, simulate_ethical_data.py, imports this module, re-uses the same simulation (same seed, same
+The sanitised version, generate_sanitised_data.py, imports this module, re-uses the same simulation (same seed, same
 underlying students) and replaces every exact amount with a range.
 
-Run:  python simulate_unethical_data.py [--students 2000] [--applicants 200] [--seed 20261016]
+Run:  python simulate_unsanitised_data.py [--students 2000] [--applicants 200] [--seed 20261016]
                                          [--out-dir .] [--format xlsx|csv]
 """
 import argparse
@@ -38,7 +38,7 @@ SEED = 20261016
 N_STUDENTS = 2_000        # simulated students (the real dataset will be closer to 20,000)
 N_APPLICANTS = 200        # distinct students with at least one funding application
 EXCEL_MAX_ROWS = 1_048_576
-OUT_STEM = "unethical_simulated_data_v2"
+OUT_STEM = "unsanitised_simulated_data_v2"
 
 APP_LAUNCH = date(2023, 9, 4)    # Monday of the launch week (September 2023)
 DATA_END = date(2026, 10, 12)    # Monday of the last complete week (data are 'as at' 2026-10-19)
